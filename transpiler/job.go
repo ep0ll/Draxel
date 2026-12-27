@@ -445,6 +445,7 @@ func transpileJob(
 	env["RUNNER_OS"] = runnerOS
 	env["RUNNER_ARCH"] = runnerArch
 	env["RUNNER_TEMP"] = "/tmp"
+	env["RUNNER_TOOL_CACHE"] = draxelToolCacheDir
 	if ghCtx.Repository != "" {
 		env["GITHUB_REPOSITORY"] = ghCtx.Repository
 	}

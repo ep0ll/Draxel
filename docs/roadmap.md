@@ -40,5 +40,9 @@ Design decisions locked in for full GitHub Actions YAML support on pure BuildKit
 - [x] Multi-platform forwarding (`--platform` → `llb.Platform`) & `DRAXEL_RESOLVE_DIGEST=true`
 - [x] Exact YAML line numbers (`yaml.Node.Line`) in `frontend.lint` warnings
 
-## Phase 4 — E2E Automation
-- [x] Add `make e2e-lima` target covering all 6 examples, `frontend.lint`, secrets, matrix, trigger skip, `dockerfile.v0`, `workflow_call.outputs`, `hashFiles`, `GITHUB_EVENT_PATH`, and artifact globs
+## Phase 4 — E2E Automation & Toolkit Integration
+- [x] Add `make e2e-lima` target covering all examples (including `external_verify.yml`, `external_reusable_verify.yml`, and `toolkit_verify.yml`), `frontend.lint`, secrets, matrix, trigger skip, `dockerfile.v0`, `workflow_call.outputs`, `hashFiles`, `GITHUB_EVENT_PATH`, and artifact globs
+- [x] Infer GitHub Actions Toolkit operations (`@actions/core`, `@actions/cache`, `@actions/artifact`, `@actions/tool-cache`) into BuildKit LLB persistent cache dirs, `RUNNER_TOOL_CACHE`, and cross-job `/.draxel/needs/*` artifact mounts (`transpiler/toolkit.go`)
+- [x] Add `frontend/toolkit_gateway.go` (`RunInGatewayContainer`) reusing `gwclient.Client.{NewContainer,Start,Release}`
+- [x] Expand `needs.*.outputs.*` / `steps.*` runtime refs in JS action `INPUT_*` env vars inside `nodeToolkitShim` (with `/tmp/` remapping to `/.draxel/tmp/`)
+- [ ] Caveat: bundled/minified JS actions that inline `@actions/cache` or `@actions/artifact` instead of calling `require(...)` bypass `Module._load` interception

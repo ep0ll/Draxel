@@ -37,7 +37,7 @@ load-lima:
 
 e2e-lima: docker-build-local load-lima
 	@set -e; \
-	for f in examples/ci.yml examples/full.yml examples/artifacts_and_outputs.yml examples/phase1_verify.yml examples/phase2_verify.yml examples/phase3_verify.yml; do \
+	for f in examples/ci.yml examples/full.yml examples/artifacts_and_outputs.yml examples/phase1_verify.yml examples/phase2_verify.yml examples/phase3_verify.yml examples/toolkit_verify.yml; do \
 	  echo "=== lint $$f ==="; \
 	  buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=$$f --opt requestid=frontend.lint --local context=. --local dockerfile=. --progress=quiet; \
 	done; \
@@ -58,7 +58,9 @@ e2e-lima: docker-build-local load-lima
 	echo "=== run examples/external_verify.yml ==="; \
 	buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/external_verify.yml --local context=. --local dockerfile=. --progress=plain; \
 	echo "=== run examples/external_reusable_verify.yml ==="; \
-	buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/external_reusable_verify.yml --local context=. --local dockerfile=. --progress=plain
+	buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/external_reusable_verify.yml --local context=. --local dockerfile=. --progress=plain; \
+	echo "=== run examples/toolkit_verify.yml ==="; \
+	buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/toolkit_verify.yml --local context=. --local dockerfile=. --progress=plain
 
 clean:
 	rm -rf bin

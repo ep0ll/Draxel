@@ -1,0 +1,25 @@
+name: Toolkit Operations Verification (@actions/core, @actions/cache, @actions/artifact)
+
+on: [push]
+
+jobs:
+  tk_producer:
+    runs-on: alpine-latest
+    outputs:
+      digest: ${{ steps.prod.outputs.digest }}
+    steps:
+      - id: prod
+        name: Toolkit producer (state + cache + artifact upload)
+        uses: ./examples/actions/toolkit_demo
+        with:
+          mode: producer
+
+  tk_consumer:
+    runs-on: alpine-latest
+    needs: [tk_producer]
+    steps:
+      - name: Toolkit consumer (cross-job artifact download + digest verify)
+        uses: ./examples/actions/toolkit_demo
+        with:
+          mode: consumer
+          expected-digest: ${{ needs.tk_producer.outputs.digest }}

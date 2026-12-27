@@ -33,6 +33,8 @@ Draxel reuses:
 - `actions/checkout` (BuildKit `context`, `with.path`, and `with.repository` → `llb.Git`)
 - `actions/cache`, `actions/setup-go`, `actions/setup-node`, `actions/setup-python` → persistent BuildKit cache mounts (`llb.AsPersistentCacheDir(..., llb.CacheMountShared)`)
 - `actions/upload-artifact` & `actions/download-artifact` purely inside BuildKit LLB (zero external artifact server)
+- GitHub Actions Toolkit integration (`@actions/core`, `@actions/cache`, `@actions/artifact`, `@actions/tool-cache`) inferred into BuildKit LLB mounts for JS actions (`pre`/`main`/`post` with `STATE_*`, `GITHUB_ENV`/`PATH`/`OUTPUT`/`STATE` heredocs, persistent `/.draxel/cache` & `RUNNER_TOOL_CACHE=/.draxel/tool-cache`, and cross-job `/.draxel/needs/*` artifact access with `sha256:` digest checks). Note: runtime `Module._load` interception applies to unbundled `require('@actions/cache')` and `require('@actions/artifact')` calls; actions that inline/bundle those libraries won't hit the shim.
+- Gateway container helper (`frontend/toolkit_gateway.go`) reusing `gwclient.Client.{NewContainer,Start,Release}`
 - `docker://<image>` action steps natively via `llb.Image` + workspace bind mount
 - Local composite and docker actions (`uses: ./path/to/action`) via `act/pkg/model.ReadAction`
 - Local reusable workflows (`uses: ./.github/workflows/*.yml`) with parent input interpolation, secrets forwarding, and `needs` barrier propagation

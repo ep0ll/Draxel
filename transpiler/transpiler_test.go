@@ -1359,3 +1359,72 @@ jobs:
 		}
 	}
 }
+
+func TestInferToolkitOpsAndNodeToolkitMounts(t *testing.T) {
+	spec := &ActionSpec{Using: "node20", Main: "index.js"}
+	caps := InferToolkitOps(spec, []byte(`
+		const core = require('@actions/core');
+		const cache = require('@actions/cache');
+		const { DefaultArtifactClient } = require('@actions/artifact');
+		const tc = require('@actions/tool-cache');
+	`))
+	if !caps.UsesCore || !caps.UsesCache || !caps.UsesArtifact || !caps.UsesToolCache {
+		t.Fatalf("expected all toolkit capabilities inferred, got %+v", caps)
+	}
+
+	const wf = `
+name: ToolkitMounts
+on: [push]
+jobs:
+  producer:
+    runs-on: alpine-latest
+    steps:
+      - run: echo ok
+  consumer:
+    runs-on: alpine-latest
+    needs: [producer]
+    steps:
+      - uses: ./.github/actions/tk
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{
+		ReadFile: func(_ context.Context, name string) ([]byte, error) {
+			return []byte("name: TK\nruns:\n  using: node20\n  main: index.js\n"), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawCacheMount, sawToolCacheMount, sawNeedsMount, sawShim bool
+	for _, op := range ops {
+		exec := op.GetExec()
+		if exec == nil {
+			continue
+		}
+		for _, m := range exec.Mounts {
+			if m.MountType == pb.MountType_CACHE && m.Dest == draxelToolkitCacheDir {
+				sawCacheMount = true
+			}
+			if m.MountType == pb.MountType_CACHE && m.Dest == draxelToolCacheDir {
+				sawToolCacheMount = true
+			}
+			if m.Dest == "/.draxel/needs/producer" && m.Readonly {
+				sawNeedsMount = true
+			}
+		}
+		joined := strings.Join(exec.Meta.Args, " ")
+		if strings.Contains(joined, "draxelCacheModule") && strings.Contains(joined, "draxelArtifactModule") && strings.Contains(joined, "resolveDraxelRefs") {
+			sawShim = true
+		}
+	}
+	for k, ok := range map[string]bool{
+		"cacheMount":     sawCacheMount,
+		"toolCacheMount": sawToolCacheMount,
+		"needsMount":     sawNeedsMount,
+		"toolkitShim":    sawShim,
+	} {
+		if !ok {
+			t.Errorf("expected %s in JS action LLB op", k)
+		}
+	}
+}

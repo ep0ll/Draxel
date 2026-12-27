@@ -79,7 +79,8 @@ Status: **Done** | **Partial** | **Todo** | **Meta** (metadata-only / warning in
 | `actions/upload-artifact` / `download-artifact` | Partial | Pure LLB `/tmp/draxel_artifacts/<name>`. Globs/`merge-multiple` in Phase 3. |
 | `GITHUB_ENV` / `GITHUB_OUTPUT` | Done | Pure-POSIX parser supporting unquoted spaces and `KEY<<EOF ... EOF` heredocs (Phase 1 fix). |
 | `GITHUB_PATH` / `GITHUB_STEP_SUMMARY` | Done | Persisted across steps and aggregated in `/draxel-out/<job>/`. |
-| `GITHUB_STATE` | Done | Initialized & persisted per job for `pre`/`post` action hooks (Phase 1). |
+| `GITHUB_STATE` | Done | Initialized & persisted per job for `pre`/`post` action hooks (`STATE_*` loaded in JS actions). |
+| `@actions/core`, `@actions/cache`, `@actions/artifact`, `@actions/tool-cache` | Done | Inferred via `InferToolkitOps`; JS shim maps `@actions/cache` (exact + `restoreKeys` prefix) to persistent `/.draxel/cache`, `@actions/artifact` (`uploadArtifact`/`listArtifacts`/`getArtifact`/`downloadArtifact`/`deleteArtifact` with `sha256:` digest check) to `/.draxel/tmp/draxel_artifacts` & `/.draxel/needs/*`, and `RUNNER_TOOL_CACHE` to `/.draxel/tool-cache`. Caveat: `Module._load` interception covers unbundled `require(...)` calls only. |
 | `GITHUB_EVENT_PATH` | Todo | Phase 3. |
 | `hashFiles(...)` | Todo | Phase 3. |
 | `strategy.*` & `runner.arch` | Done | Populated from matrix strategy & BuildKit target platform (Phase 1). |

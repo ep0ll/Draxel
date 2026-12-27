@@ -276,12 +276,12 @@ func transpileStep(
 
 	// Local composite, docker (image or Dockerfile), or JS actions (`uses: ./path`).
 	if strings.HasPrefix(step.Uses, "./") && opts.ReadFile != nil {
-		return transpileLocalActionStep(ctx, jobID, idx, stepName, step, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
+		return transpileLocalActionStep(ctx, jobID, idx, stepName, step, resolvedWith, st, srcState, depStates, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
 	}
 
 	// Remote actions (`uses: owner/repo[/subpath]@ref`) fetched via BuildKit llb.Git.
 	if step.Uses != "" && opts.ResolveRemoteFile != nil {
-		return transpileRemoteActionStep(ctx, jobID, idx, stepName, step, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
+		return transpileRemoteActionStep(ctx, jobID, idx, stepName, step, resolvedWith, st, srcState, depStates, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
 	}
 
 	if step.Uses != "" {
@@ -415,6 +415,7 @@ func transpileLocalActionStep(
 	resolvedWith map[string]string,
 	st llb.State,
 	srcState llb.State,
+	depStates map[string]llb.State,
 	workDir string,
 	defaultShell string,
 	defaultTimeout string,
@@ -437,7 +438,7 @@ func transpileLocalActionStep(
 	if err != nil {
 		return st, activeCaches, fmt.Errorf("failed to read local action %q: %w", step.Uses, err)
 	}
-	return executeActionSpec(ctx, jobID, idx, stepName, step, data, actionDir, srcState, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
+	return executeActionSpec(ctx, jobID, idx, stepName, step, data, actionDir, srcState, resolvedWith, st, srcState, depStates, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
 }
 
 func transpileRemoteActionStep(
@@ -449,6 +450,7 @@ func transpileRemoteActionStep(
 	resolvedWith map[string]string,
 	st llb.State,
 	srcState llb.State,
+	depStates map[string]llb.State,
 	workDir string,
 	defaultShell string,
 	defaultTimeout string,
@@ -480,7 +482,7 @@ func transpileRemoteActionStep(
 	if err != nil {
 		return st, activeCaches, fmt.Errorf("failed to resolve remote action %q: %w", step.Uses, err)
 	}
-	return executeActionSpec(ctx, jobID, idx, stepName, step, data, ref.Subpath, actionRepo, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
+	return executeActionSpec(ctx, jobID, idx, stepName, step, data, ref.Subpath, actionRepo, resolvedWith, st, srcState, depStates, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, mergedEnv, interp, activeCaches, opts)
 }
 
 func executeActionSpec(
@@ -495,6 +497,7 @@ func executeActionSpec(
 	resolvedWith map[string]string,
 	st llb.State,
 	srcState llb.State,
+	depStates map[string]llb.State,
 	workDir string,
 	defaultShell string,
 	defaultTimeout string,
@@ -555,7 +558,7 @@ func executeActionSpec(
 			if sub.Name == "" {
 				sub.Name = fmt.Sprintf("%s (%d)", stepName, j+1)
 			}
-			st, activeCaches, err = transpileStep(ctx, jobID, idx*100+j, &sub, st, srcState, nil, actionEnv, workDir, defaultShell, defaultTimeout, jobContinueOnErr, &actionGHCtx, actionInterp, activeCaches, &repoMount, actionPath, opts)
+			st, activeCaches, err = transpileStep(ctx, jobID, idx*100+j, &sub, st, srcState, depStates, actionEnv, workDir, defaultShell, defaultTimeout, jobContinueOnErr, &actionGHCtx, actionInterp, activeCaches, &repoMount, actionPath, opts)
 			if err != nil {
 				return st, activeCaches, err
 			}
@@ -619,7 +622,7 @@ func executeActionSpec(
 		return st, activeCaches, nil
 
 	case isNodeUsing(spec.Using):
-		return transpileNodeActionStep(jobID, stepName, step.ID, spec, actionDir, actionPath, actionRepoState, inputs, st, workDir, actionEnv, actionInterp, activeCaches, opts), activeCaches, nil
+		return transpileNodeActionStep(jobID, stepName, step.ID, spec, actionDir, actionPath, actionRepoState, depStates, inputs, st, workDir, actionEnv, actionInterp, activeCaches, opts), activeCaches, nil
 	}
 
 	st = st.Run(
@@ -629,40 +632,12 @@ func executeActionSpec(
 	return st, activeCaches, nil
 }
 
-// nodeRunnerShim wraps JS action execution so legacy `::set-output name=k::v`
-// workflow commands (used by @actions/core v1.x / node12 actions) are also
-// persisted to $GITHUB_OUTPUT alongside modern file-based outputs.
-const nodeRunnerShim = `const fs = require('fs');
-const path = require('path');
-const outFile = process.env.GITHUB_OUTPUT || '';
-for (const k of ['GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_OUTPUT', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY']) {
-  const f = process.env[k];
-  if (f && !fs.existsSync(f)) {
-    fs.mkdirSync(path.dirname(f), { recursive: true });
-    fs.writeFileSync(f, '');
-  }
-}
-const origWrite = process.stdout.write.bind(process.stdout);
-process.stdout.write = (chunk, encoding, cb) => {
-  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-  if (outFile) {
-    for (const line of text.split(/\r?\n/)) {
-      const m = line.match(/^(?:::|##\[)set-output name=([^:,;\]]+)[^:\]]*(?:::|;\])(.*)$/);
-      if (m) {
-        fs.appendFileSync(outFile, m[1] + '=' + m[2] + '\n');
-      }
-    }
-  }
-  return origWrite(chunk, encoding, cb);
-};
-require(process.argv[1]);
-`
-
 func transpileNodeActionStep(
 	jobID, stepName, stepID string,
 	spec *ActionSpec,
 	actionDir, actionPath string,
 	actionRepoState llb.State,
+	depStates map[string]llb.State,
 	inputs map[string]any,
 	workspaceState llb.State,
 	workDir string,
@@ -685,6 +660,10 @@ func transpileNodeActionStep(
 	}
 	setActionEnvFiles(actionEnv, workDir)
 	actionEnv["GITHUB_ACTION_PATH"] = actionPath
+	actionEnv["DRAXEL_CACHE_DIR"] = draxelToolkitCacheDir
+	actionEnv["RUNNER_TOOL_CACHE"] = draxelToolCacheDir
+	actionEnv["RUNNER_TEMP"] = draxelActionTmpDir
+	actionEnv["TMPDIR"] = draxelActionTmpDir
 
 	st := workspaceState
 	runPhase := func(phase, script, cond string) {
@@ -696,12 +675,13 @@ func transpileNodeActionStep(
 		}
 		scriptPath := path.Join(draxelActionRepoDir, actionDir, script)
 		runOpts := []llb.RunOption{
-			llb.Args([]string{"node", "-e", nodeRunnerShim, scriptPath}),
+			llb.Args([]string{"node", "-e", nodeToolkitShim, scriptPath}),
 			llb.Dir(workDir),
 			llb.WithCustomName(fmt.Sprintf("[%s] %s (%s)", jobID, stepName, phase)),
 			llb.AddMount(draxelActionRepoDir, actionRepoState, llb.Readonly),
 		}
 		runOpts = attachSharedActionMounts(runOpts, st, workDir)
+		runOpts = appendToolkitMounts(runOpts, jobID, depStates)
 		runOpts = appendSortedEnv(runOpts, actionEnv)
 		runOpts = appendCacheMounts(runOpts, activeCaches)
 		runOpts = appendSSH(runOpts, opts.SSH)
