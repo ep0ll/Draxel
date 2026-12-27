@@ -1,0 +1,12 @@
+name: Greet
+description: Local composite action example
+inputs:
+  who:
+    description: Recipient name
+    default: world
+runs:
+  using: composite
+  steps:
+    - name: Print greeting
+      shell: sh
+      run: 'echo "composite-action: hello ${{ inputs.who }}"'

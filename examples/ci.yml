@@ -1,4 +1,4 @@
-# syntax=draxel:local
+# syntax=local/draxel:dev
 name: Example CI
 
 on:
@@ -14,12 +14,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check files
-        run: ls -la && echo "env=${{ env.APP_ENV }}"
+        run: |
+          ls -la
+          echo "env=${{ env.APP_ENV }}"
+          echo "FROM_LINT=ok" >> "$GITHUB_ENV"
+      - name: Verify GITHUB_ENV persistence
+        run: echo "persisted=$FROM_LINT"
+
+  parallel_check:
+    runs-on: busybox
+    steps:
+      - name: Run in parallel on busybox
+        run: echo "hello from busybox"
 
   test:
     runs-on: alpine-latest
-    needs: [lint]
+    needs: [lint, parallel_check]
     steps:
       - uses: actions/checkout@v4
       - name: Run tests
-        run: echo "running tests"
+        run: echo "running tests after lint + parallel_check"

@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:latest
 
-ARG GO_VERSION=1.27
-ARG ALPINE_VERSION=3.21
+ARG GO_IMAGE=golang:alpine
 
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS build
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 RUN apk add --no-cache git
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY . .
 ARG TARGETOS
 ARG TARGETARCH
@@ -15,7 +14,7 @@ ARG REVISION=unknown
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath \
+    go build -mod=vendor -trimpath \
     -ldflags "-s -w -X github.com/draxel/draxel/version.Version=${VERSION} -X github.com/draxel/draxel/version.Revision=${REVISION}" \
     -o /out/draxel ./cmd/draxel
 

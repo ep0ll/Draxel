@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"strings"
@@ -13,7 +14,12 @@ import (
 	"github.com/draxel/draxel/transpiler"
 	"github.com/draxel/draxel/version"
 	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/client/llb/sourceresolver"
+	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/moby/buildkit/frontend/subrequests/lint"
+	"github.com/moby/buildkit/frontend/subrequests/outline"
+	"github.com/moby/buildkit/frontend/subrequests/targets"
 	"github.com/moby/buildkit/solver/pb"
 )
 
@@ -30,8 +36,8 @@ func cleanSnapshotPath(name string) (string, error) {
 }
 
 // BuildFunc returns a BuildKit gwclient.BuildFunc wired through lumet's
-// builder, gateway, and solver packages, transpiling GitHub Actions YAML
-// workflows into BuildKit LLB.
+// builder, gateway, and solver packages, BuildKit's sourceresolver, and
+// transpiling GitHub Actions YAML workflows into pure BuildKit LLB.
 func BuildFunc() gwclient.BuildFunc {
 	return builder.NewBuildFunc(func(ctx context.Context, c frontend.Client) (*gwclient.Result, error) {
 		opts := c.BuildOpts().Opts
@@ -88,15 +94,24 @@ func BuildFunc() gwclient.BuildFunc {
 			ExternalFrontend: func(ctx context.Context, ref string) (*gwclient.Result, error) {
 				return solver.ForwardGateway(ctx, c, ref)
 			},
+			ListTargets: func(ctx context.Context) (*targets.List, error) {
+				return handleListTargets(data, opts)
+			},
+			Outline: func(ctx context.Context) (*outline.Outline, error) {
+				return handleOutline(data, opts)
+			},
+			Lint: func(ctx context.Context) (*lint.LintResults, error) {
+				return handleLint(src, data, opts)
+			},
 			Build: func(ctx context.Context) (*gwclient.Result, error) {
-				return buildWorkflow(ctx, c, src, data, opts)
+				return buildWorkflow(ctx, c, src, ref, data, opts)
 			},
 		})
 		return res, err
 	})
 }
 
-func buildWorkflow(ctx context.Context, c frontend.Client, src *Source, data []byte, opts map[string]string) (*gwclient.Result, error) {
+func buildWorkflow(ctx context.Context, c frontend.Client, src *Source, defRef gwclient.Reference, data []byte, opts map[string]string) (*gwclient.Result, error) {
 	// Source context passed via --local context=. (or docker buildx build .)
 	srcState := llb.Local("context",
 		llb.SharedKeyHint("context"),
@@ -104,24 +119,126 @@ func buildWorkflow(ctx context.Context, c frontend.Client, src *Source, data []b
 		llb.WithCustomName("[internal] load build context"),
 	)
 
+	// Read local actions / reusable workflows from the BuildKit dockerfile/source ref.
+	readFile := func(ctx context.Context, name string) ([]byte, error) {
+		cleaned, err := cleanSnapshotPath(name)
+		if err != nil {
+			return nil, err
+		}
+		return defRef.ReadFile(ctx, gwclient.ReadRequest{
+			Filename: cleaned,
+		})
+	}
+
+	imr := sourceresolver.NewImageMetaResolver(c)
+
 	trOpts := transpiler.OptionsFromBuildOpts(opts)
 	if trOpts.WorkflowPath == "" {
 		trOpts.WorkflowPath = src.Filename()
 	}
+	trOpts.ReadFile = readFile
+	trOpts.MetaResolver = imr
 
-	finalState, err := transpiler.Transpile(ctx, data, srcState, trOpts)
+	trRes, err := transpiler.TranspileWithResult(ctx, data, srcState, trOpts)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", src.Filename(), err)
 	}
 
-	def, err := finalState.Marshal(ctx)
+	def, err := trRes.State.Marshal(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal workflow LLB: %w", err)
 	}
 
-	return c.Solve(ctx, gwclient.SolveRequest{
+	res, err := c.Solve(ctx, gwclient.SolveRequest{
 		Definition: def.ToPB(),
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	if trRes.ImageConfig != nil {
+		cfgBytes, err := json.Marshal(trRes.ImageConfig)
+		if err == nil {
+			res.AddMeta(exptypes.ExporterImageConfigKey, cfgBytes)
+		}
+	}
+
+	return res, nil
+}
+
+func handleListTargets(data []byte, opts map[string]string) (*targets.List, error) {
+	summary, err := transpiler.InspectWorkflow(data, transpiler.OptionsFromBuildOpts(opts))
+	if err != nil {
+		return nil, err
+	}
+	list := &targets.List{
+		Targets: make([]targets.Target, 0, len(summary.Jobs)),
+	}
+	for i, j := range summary.Jobs {
+		list.Targets = append(list.Targets, targets.Target{
+			Name:        j.ID,
+			Default:     i == len(summary.Jobs)-1,
+			Description: j.Description,
+			Base:        j.Image,
+		})
+	}
+	return list, nil
+}
+
+func handleOutline(data []byte, opts map[string]string) (*outline.Outline, error) {
+	summary, err := transpiler.InspectWorkflow(data, transpiler.OptionsFromBuildOpts(opts))
+	if err != nil {
+		return nil, err
+	}
+	out := &outline.Outline{
+		Name:        summary.Name,
+		Description: fmt.Sprintf("GitHub Actions workflow (%d jobs)", len(summary.Jobs)),
+	}
+	for k, v := range summary.Inputs {
+		out.Args = append(out.Args, outline.Arg{
+			Name:  "INPUT_" + k,
+			Value: v,
+		})
+	}
+	for _, s := range summary.Secrets {
+		out.Secrets = append(out.Secrets, outline.Secret{
+			Name: s,
+		})
+	}
+	for _, c := range summary.CacheMounts {
+		out.Cache = append(out.Cache, outline.CacheMount{
+			ID: c.ID,
+		})
+	}
+	return out, nil
+}
+
+func handleLint(src *Source, data []byte, opts map[string]string) (*lint.LintResults, error) {
+	results := &lint.LintResults{}
+	srcIdx := results.AddSource(src.Sources())
+
+	trOpts := transpiler.OptionsFromBuildOpts(opts)
+	trOpts.Strict = true
+	summary, err := transpiler.InspectWorkflow(data, trOpts)
+	if err != nil {
+		results.Error = &lint.BuildError{
+			Message: err.Error(),
+			Location: pb.Location{
+				SourceIndex: int32(srcIdx),
+			},
+		}
+		return results, nil
+	}
+	for _, w := range summary.Warnings {
+		results.Warnings = append(results.Warnings, lint.Warning{
+			RuleName: "DraxelCompatibility",
+			Detail:   w,
+			Location: &pb.Location{
+				SourceIndex: int32(srcIdx),
+			},
+		})
+	}
+	return results, nil
 }
 
 // WrapRange converts a 1-based line number into a pb.Range slice.

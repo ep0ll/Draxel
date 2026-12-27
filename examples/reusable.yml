@@ -1,0 +1,13 @@
+name: Reusable Example
+on:
+  workflow_call:
+    inputs:
+      message:
+        type: string
+        default: default-reusable-msg
+jobs:
+  echo_job:
+    runs-on: alpine-latest
+    steps:
+      - name: Echo reusable message
+        run: 'echo "reusable-workflow: ${{ inputs.message }}"'

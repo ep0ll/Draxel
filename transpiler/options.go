@@ -1,6 +1,12 @@
 package transpiler
 
-import "strings"
+import (
+	"context"
+	"strings"
+
+	"github.com/moby/buildkit/client/llb"
+	"github.com/nektos/act/pkg/model"
+)
 
 const (
 	// DefaultWorkspaceDir is the container directory where the repo is checked out.
@@ -10,6 +16,17 @@ const (
 	// and no container.image is specified.
 	DefaultRunnerImage = "ubuntu:24.04"
 )
+
+// ReadFileFunc reads a file relative to the workflow source context (e.g., for
+// local composite/docker actions and local reusable workflows).
+type ReadFileFunc func(ctx context.Context, filename string) ([]byte, error)
+
+// CacheMountSpec describes a BuildKit persistent cache mount attached by
+// an `actions/cache` step.
+type CacheMountSpec struct {
+	ID   string
+	Path string
+}
 
 // Options configures how a GitHub Actions workflow is transpiled into BuildKit LLB.
 type Options struct {
@@ -37,7 +54,10 @@ type Options struct {
 	// Env holds extra environment variables passed via --build-arg ENV_FOO=bar.
 	Env map[string]string
 
-	// Inputs holds workflow_dispatch inputs passed via --build-arg INPUT_FOO=bar.
+	// Vars holds repository variables passed via --build-arg VAR_FOO=bar.
+	Vars map[string]string
+
+	// Inputs holds workflow_dispatch / workflow_call inputs passed via --build-arg INPUT_FOO=bar.
 	Inputs map[string]string
 
 	// BuildArgs holds all raw build-arg key/value pairs.
@@ -45,6 +65,23 @@ type Options struct {
 
 	// RunnerImageMap maps GitHub Actions runs-on labels to container images.
 	RunnerImageMap map[string]string
+
+	// Strict enables act's strict YAML schema validation.
+	Strict bool
+
+	// ReadFile resolves local actions (./...) and local reusable workflows.
+	ReadFile ReadFileFunc
+
+	// MetaResolver resolves OCI image configs directly through BuildKit
+	// (via sourceresolver.NewImageMetaResolver(client)).
+	MetaResolver llb.ImageMetaResolver
+
+	// GitHubContext overrides the synthesized `github.*` expression context.
+	GitHubContext *model.GithubContext
+
+	// initialDeps attaches upstream LLB states as barriers before every root job
+	// (used when invoking a reusable workflow with job-level `needs`).
+	initialDeps map[string]llb.State
 }
 
 // DefaultRunnerImages returns standard mappings from GitHub-hosted runner labels
@@ -56,7 +93,8 @@ func DefaultRunnerImages() map[string]string {
 		"ubuntu-22.04":  "ubuntu:22.04",
 		"ubuntu-20.04":  "ubuntu:20.04",
 		"debian-latest": "debian:bookworm",
-		"alpine-latest": "alpine:3.21",
+		"alpine-latest": "alpine:latest",
+		"busybox":       "busybox:latest",
 	}
 }
 
@@ -68,6 +106,7 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 		DefaultImage:   opts["build-arg:DRAXEL_DEFAULT_IMAGE"],
 		WorkspaceDir:   opts["build-arg:DRAXEL_WORKSPACE"],
 		Env:            make(map[string]string),
+		Vars:           make(map[string]string),
 		Inputs:         make(map[string]string),
 		BuildArgs:      make(map[string]string),
 		RunnerImageMap: DefaultRunnerImages(),
@@ -81,6 +120,9 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 	if o.WorkspaceDir == "" {
 		o.WorkspaceDir = DefaultWorkspaceDir
 	}
+	if strings.EqualFold(opts["build-arg:DRAXEL_STRICT"], "true") {
+		o.Strict = true
+	}
 
 	for k, v := range opts {
 		switch {
@@ -88,6 +130,11 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 			o.Inputs[strings.TrimPrefix(k, "build-arg:INPUT_")] = v
 		case strings.HasPrefix(k, "build-arg:ENV_"):
 			o.Env[strings.TrimPrefix(k, "build-arg:ENV_")] = v
+		case strings.HasPrefix(k, "build-arg:VAR_"):
+			o.Vars[strings.TrimPrefix(k, "build-arg:VAR_")] = v
+		case strings.HasPrefix(k, "build-arg:RUNNER_"):
+			label := strings.ToLower(strings.ReplaceAll(strings.TrimPrefix(k, "build-arg:RUNNER_"), "_", "-"))
+			o.RunnerImageMap[label] = v
 		case strings.HasPrefix(k, "build-arg:"):
 			o.BuildArgs[strings.TrimPrefix(k, "build-arg:")] = v
 		case k == "secrets":

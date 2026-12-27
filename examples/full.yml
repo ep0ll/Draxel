@@ -1,0 +1,62 @@
+name: Matrix, Secrets, Cache, Actions & Reusable Workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      greeting:
+        default: hello-from-draxel
+
+jobs:
+  matrix:
+    runs-on: alpine-latest
+    strategy:
+      matrix:
+        flavor: [alpha, beta]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/draxel-cache
+          key: example-v1
+      - name: Write cache (${{ matrix.flavor }})
+        run: |
+          echo "flavor=${{ matrix.flavor }}"
+          echo "${{ matrix.flavor }}" > /tmp/draxel-cache/flavor-${{ matrix.flavor }}.txt
+          ls -la /tmp/draxel-cache
+      - name: Allowed failure
+        continue-on-error: true
+        run: exit 1
+      - name: Skipped step
+        if: false
+        run: exit 99
+      - name: Local composite action
+        uses: ./examples/actions/greet
+        with:
+          who: "${{ matrix.flavor }}"
+
+  secrets_and_docker:
+    runs-on: alpine-latest
+    needs: [matrix]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify secret mounted safely
+        env:
+          MY_SECRET_ENV: ${{ secrets.API_TOKEN }}
+        run: |
+          if [ -n "$MY_SECRET_ENV" ]; then
+            echo "secret received (len=${#MY_SECRET_ENV})"
+          else
+            echo "secret missing" >&2
+            exit 1
+          fi
+      - name: Docker action step
+        uses: docker://busybox:latest
+        with:
+          entrypoint: /bin/echo
+          args: docker-action-ok
+
+  reuse:
+    needs: [secrets_and_docker]
+    uses: ./examples/reusable.yml
+    with:
+      message: "${{ inputs.greeting }}"
