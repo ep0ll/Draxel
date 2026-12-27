@@ -86,6 +86,17 @@ type Options struct {
 	// NetworkMode overrides BuildKit network mode ("none", "host", "sandbox").
 	NetworkMode string
 
+	// EnforceTriggers enables `on.<event>` trigger matching via act/pkg/workflowpattern.
+	// Also enabled automatically when Branch, Tag, ChangedFiles, or EventAction is set.
+	EnforceTriggers bool
+
+	// Branch, Tag, ChangedFiles, and EventAction are used to evaluate `on.<event>`
+	// filters (branches, branches-ignore, tags, tags-ignore, paths, paths-ignore, types).
+	Branch       string
+	Tag          string
+	ChangedFiles []string
+	EventAction  string
+
 	// initialDeps attaches upstream LLB states as barriers before every root job
 	// (used when invoking a reusable workflow with job-level `needs`).
 	initialDeps map[string]llb.State
@@ -113,11 +124,24 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 		DefaultImage:   opts["build-arg:DRAXEL_DEFAULT_IMAGE"],
 		WorkspaceDir:   opts["build-arg:DRAXEL_WORKSPACE"],
 		NetworkMode:    opts["build-arg:DRAXEL_NETWORK"],
+		Branch:         opts["build-arg:DRAXEL_BRANCH"],
+		Tag:            opts["build-arg:DRAXEL_TAG"],
+		EventAction:    opts["build-arg:DRAXEL_EVENT_ACTION"],
 		Env:            make(map[string]string),
 		Vars:           make(map[string]string),
 		Inputs:         make(map[string]string),
 		BuildArgs:      make(map[string]string),
 		RunnerImageMap: DefaultRunnerImages(),
+	}
+	if strings.EqualFold(opts["build-arg:DRAXEL_ENFORCE_TRIGGERS"], "true") {
+		o.EnforceTriggers = true
+	}
+	if files := opts["build-arg:DRAXEL_CHANGED_FILES"]; files != "" {
+		for _, f := range strings.Split(files, ",") {
+			if trimmed := strings.TrimSpace(f); trimmed != "" {
+				o.ChangedFiles = append(o.ChangedFiles, trimmed)
+			}
+		}
 	}
 	if sshRaw := opts["build-arg:DRAXEL_SSH"]; sshRaw != "" {
 		for _, id := range strings.Split(sshRaw, ",") {

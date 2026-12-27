@@ -630,3 +630,147 @@ jobs:
 		t.Fatalf("missing expected artifact/output wiring: upload=%v download=%v export=%v needsMount=%v", sawUpload, sawDownload, sawExportOutputs, sawNeedsMount)
 	}
 }
+
+func TestTriggerFilteringWithWorkflowPattern(t *testing.T) {
+	const wf = `
+name: Filtered
+on:
+  push:
+    branches: [main, "release/**"]
+    paths: ["src/**"]
+    paths-ignore: ["src/**/*.md"]
+  pull_request:
+    types: [opened, synchronize]
+jobs:
+  build:
+    runs-on: alpine-latest
+    steps:
+      - run: echo "triggered"
+`
+	parsed, err := ParseWorkflow([]byte(wf))
+	if err != nil {
+		t.Fatalf("ParseWorkflow failed: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		opts Options
+		want bool
+	}{
+		{"matching branch & path", Options{Event: "push", Branch: "main", ChangedFiles: []string{"src/app.go"}}, true},
+		{"matching glob branch", Options{Event: "push", Branch: "release/v1", ChangedFiles: []string{"src/app.go"}}, true},
+		{"non-matching branch", Options{Event: "push", Branch: "feature/foo", ChangedFiles: []string{"src/app.go"}}, false},
+		{"ignored md path", Options{Event: "push", Branch: "main", ChangedFiles: []string{"src/README.md"}}, false},
+		{"non-matching path", Options{Event: "push", Branch: "main", ChangedFiles: []string{"docs/guide.md"}}, false},
+		{"matching pr type", Options{Event: "pull_request", EventAction: "opened"}, true},
+		{"non-matching pr type", Options{Event: "pull_request", EventAction: "closed"}, false},
+		{"unlisted event enforced", Options{Event: "schedule", EnforceTriggers: true}, false},
+		{"default no-filter runs", Options{Event: "push"}, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec, err := ShouldRunWorkflow(parsed, tc.opts)
+			if err != nil {
+				t.Fatalf("ShouldRunWorkflow error: %v", err)
+			}
+			if dec.Run != tc.want {
+				t.Errorf("got Run=%v (%s), want %v", dec.Run, dec.Reason, tc.want)
+			}
+		})
+	}
+}
+
+func TestStepConclusionAndCompositeOutputsAndDockerLifecycle(t *testing.T) {
+	files := map[string][]byte{
+		".github/actions/comp/action.yml": []byte(`
+name: CompOut
+description: composite with output
+outputs:
+  result:
+    description: computed result
+    value: "computed-ok"
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: echo "hi"
+`),
+		".github/actions/dock/action.yml": []byte(`
+name: DockLife
+description: docker action with pre/post
+runs:
+  using: docker
+  image: docker://busybox:latest
+  pre-entrypoint: /bin/echo
+  entrypoint: /bin/echo
+  post-entrypoint: /bin/echo
+  args: ["main-run"]
+`),
+	}
+	readFile := func(_ context.Context, name string) ([]byte, error) {
+		return files[name], nil
+	}
+
+	const wf = `
+name: Lifecycle
+on: [push]
+jobs:
+  run:
+    runs-on: alpine-latest
+    timeout-minutes: 7
+    steps:
+      - id: soft
+        continue-on-error: true
+        run: exit 1
+      - name: Check conclusion
+        run: echo "out=${{ steps.soft.outcome }} conc=${{ steps.soft.conclusion }}"
+      - id: c1
+        uses: ./.github/actions/comp
+      - uses: ./.github/actions/dock
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{ReadFile: readFile})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawConclusion, sawJobTimeout, sawCompOut, sawPre, sawPost bool
+	for _, op := range ops {
+		exec := op.GetExec()
+		if exec == nil {
+			continue
+		}
+		joined := strings.Join(exec.Meta.Args, " ")
+		if strings.Contains(joined, "/tmp/draxel_steps/soft/conclusion") {
+			sawConclusion = true
+		}
+		if strings.Contains(joined, "timeout 7m") {
+			sawJobTimeout = true
+		}
+		if strings.Contains(joined, "/tmp/draxel_steps/c1/outputs") && strings.Contains(joined, "computed-ok") {
+			sawCompOut = true
+		}
+	}
+	def, _ := st.Marshal(context.Background())
+	for _, m := range def.Metadata {
+		if name, ok := m.Description["llb.customname"]; ok {
+			if strings.Contains(name, "(pre)") {
+				sawPre = true
+			}
+			if strings.Contains(name, "(post)") {
+				sawPost = true
+			}
+		}
+	}
+	for k, ok := range map[string]bool{
+		"conclusion": sawConclusion,
+		"jobTimeout": sawJobTimeout,
+		"compOut":    sawCompOut,
+		"dockerPre":  sawPre,
+		"dockerPost": sawPost,
+	} {
+		if !ok {
+			t.Errorf("expected %s in LLB graph", k)
+		}
+	}
+}

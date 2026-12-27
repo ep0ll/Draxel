@@ -24,12 +24,13 @@ import (
 )
 
 var (
-	secretRefPattern     = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
-	stepOutputRefPattern = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
-	stepOutcomePattern   = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outcome\s*\}\}`)
-	needsOutputPattern   = regexp.MustCompile(`\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
-	exprRefPattern       = regexp.MustCompile(`\$\{\{\s*(.*?)\s*\}\}`)
-	decodeNodeMu         sync.Mutex
+	secretRefPattern      = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
+	stepOutputRefPattern  = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
+	stepOutcomePattern    = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outcome\s*\}\}`)
+	stepConclusionPattern = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.conclusion\s*\}\}`)
+	needsOutputPattern    = regexp.MustCompile(`\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
+	exprRefPattern        = regexp.MustCompile(`\$\{\{\s*(.*?)\s*\}\}`)
+	decodeNodeMu          sync.Mutex
 )
 
 // WorkflowSummary contains inspected metadata for BuildKit subrequests
@@ -37,6 +38,7 @@ var (
 type WorkflowSummary struct {
 	Name        string
 	RunName     string
+	Events      []string
 	Concurrency *ConcurrencySpec
 	Permissions map[string]string
 	Jobs        []JobSummary
@@ -65,30 +67,39 @@ type Result struct {
 	Image       string
 }
 
-// ParseWorkflow parses a GitHub Actions workflow YAML document using act's model.
-// It guards act's global OnDecodeNodeError hook so invalid YAML returns a Go error
-// instead of terminating the BuildKit frontend process.
-func ParseWorkflow(data []byte) (*model.Workflow, error) {
-	return ParseWorkflowStrict(data, false)
-}
-
-// ParseWorkflowStrict parses a workflow YAML document with optional strict schema checks.
-func ParseWorkflowStrict(data []byte, strict bool) (*model.Workflow, error) {
+// withDecodeGuard intercepts act's global OnDecodeNodeError hook so malformed
+// YAML nodes return Go errors instead of calling log.Fatalf.
+func withDecodeGuard(fn func() error) error {
 	var decodeErr error
 	decodeNodeMu.Lock()
 	prev := model.OnDecodeNodeError
 	model.OnDecodeNodeError = func(node yaml.Node, out any, err error) {
 		decodeErr = fmt.Errorf("failed to decode YAML node at line %d into %T: %w", node.Line, out, err)
 	}
-	wf, err := model.ReadWorkflow(bytes.NewReader(data), strict)
+	err := fn()
 	model.OnDecodeNodeError = prev
 	decodeNodeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return decodeErr
+}
 
+// ParseWorkflow parses a GitHub Actions workflow YAML document using act's model.
+func ParseWorkflow(data []byte) (*model.Workflow, error) {
+	return ParseWorkflowStrict(data, false)
+}
+
+// ParseWorkflowStrict parses a workflow YAML document with optional strict schema checks.
+func ParseWorkflowStrict(data []byte, strict bool) (*model.Workflow, error) {
+	var wf *model.Workflow
+	err := withDecodeGuard(func() error {
+		var rErr error
+		wf, rErr = model.ReadWorkflow(bytes.NewReader(data), strict)
+		return rErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse workflow YAML: %w", err)
-	}
-	if decodeErr != nil {
-		return nil, decodeErr
 	}
 	if wf == nil {
 		return nil, fmt.Errorf("workflow YAML is empty")
@@ -102,17 +113,13 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	normalizeOptions(&opts)
 	meta, _ := ParseWorkflowMeta(data)
-	if opts.DefaultImage == "" {
-		opts.DefaultImage = DefaultRunnerImage
-	}
-	if opts.RunnerImageMap == nil {
-		opts.RunnerImageMap = DefaultRunnerImages()
-	}
 
 	summary := &WorkflowSummary{
 		Name:   wf.Name,
-		Inputs: make(map[string]string),
+		Events: sortedEvents(wf),
+		Inputs: collectWorkflowInputs(wf, nil),
 	}
 	if meta != nil {
 		summary.RunName = meta.RunName
@@ -122,27 +129,9 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 			summary.Warnings = append(summary.Warnings, fmt.Sprintf("workflow concurrency group %q is metadata-only in pure BuildKit LLB", meta.Concurrency.Group))
 		}
 	}
-	if wd := wf.WorkflowDispatchConfig(); wd != nil {
-		for k, v := range wd.Inputs {
-			summary.Inputs[k] = v.Default
-		}
-	}
-	if wc := wf.WorkflowCallConfig(); wc != nil {
-		for k, v := range wc.Inputs {
-			if v.Default.Kind == yaml.ScalarNode {
-				summary.Inputs[k] = v.Default.Value
-			}
-		}
-	}
 
 	secretSet := make(map[string]bool)
-	var jobIDs []string
-	for id := range wf.Jobs {
-		jobIDs = append(jobIDs, id)
-	}
-	sort.Strings(jobIDs)
-
-	for _, id := range jobIDs {
+	for _, id := range sortedJobIDs(wf) {
 		job := wf.GetJob(id)
 		if job == nil {
 			continue
@@ -174,7 +163,13 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 		})
 
 		if len(job.Services) > 0 {
-			summary.Warnings = append(summary.Warnings, fmt.Sprintf("job %q declares services which are annotated but not started as sidecar daemons in pure LLB", id))
+			summary.Warnings = append(summary.Warnings, fmt.Sprintf("job %q declares services which are not started as sidecar daemons in pure LLB", id))
+		}
+		if c := job.Container(); c != nil && len(c.Ports) > 0 {
+			summary.Warnings = append(summary.Warnings, fmt.Sprintf("job %q declares container.ports which are metadata-only in pure BuildKit LLB", id))
+		}
+		if job.Strategy != nil && job.Strategy.MaxParallelString != "" {
+			summary.Warnings = append(summary.Warnings, fmt.Sprintf("job %q sets strategy.max-parallel=%s (BuildKit controls scheduling concurrency)", id, job.Strategy.MaxParallelString))
 		}
 
 		for _, s := range job.Steps {
@@ -184,7 +179,7 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 			for _, sec := range extractSecretRefs(s.Run) {
 				secretSet[sec] = true
 			}
-			for _, v := range decodeEnvNode(s.Env) {
+			for _, v := range safeStepEnv(s) {
 				for _, sec := range extractSecretRefs(v) {
 					secretSet[sec] = true
 				}
@@ -232,41 +227,21 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 	if err != nil {
 		return nil, err
 	}
+	normalizeOptions(&opts)
 	meta, _ := ParseWorkflowMeta(data)
 
-	if opts.DefaultImage == "" {
-		opts.DefaultImage = DefaultRunnerImage
-	}
-	if opts.WorkspaceDir == "" {
-		opts.WorkspaceDir = DefaultWorkspaceDir
-	}
-	if opts.RunnerImageMap == nil {
-		opts.RunnerImageMap = DefaultRunnerImages()
-	}
-	if opts.Event == "" {
-		opts.Event = "push"
+	// Evaluate `on.<event>` trigger filters using act/pkg/workflowpattern.
+	if decision, err := ShouldRunWorkflow(wf, opts); err != nil {
+		return nil, err
+	} else if !decision.Run {
+		st := llb.Image(opts.DefaultImage, withMetaOpts(opts, fmt.Sprintf("[draxel] skip (%s)", opts.Event))...).Run(
+			llb.Args([]string{"/bin/sh", "-c", fmt.Sprintf("echo %q", "draxel: workflow skipped: "+decision.Reason)}),
+			llb.WithCustomName(fmt.Sprintf("[draxel] skipped (%s)", decision.Reason)),
+		).Root()
+		return &Result{State: st, Image: opts.DefaultImage}, nil
 	}
 
-	// Merge workflow_dispatch / workflow_call default inputs when not overridden.
-	mergedInputs := make(map[string]string, len(opts.Inputs))
-	if wd := wf.WorkflowDispatchConfig(); wd != nil {
-		for k, v := range wd.Inputs {
-			if v.Default != "" {
-				mergedInputs[k] = v.Default
-			}
-		}
-	}
-	if wc := wf.WorkflowCallConfig(); wc != nil {
-		for k, v := range wc.Inputs {
-			if v.Default.Kind == yaml.ScalarNode && v.Default.Value != "" {
-				mergedInputs[k] = v.Default.Value
-			}
-		}
-	}
-	for k, v := range opts.Inputs {
-		mergedInputs[k] = v
-	}
-	opts.Inputs = mergedInputs
+	opts.Inputs = collectWorkflowInputs(wf, opts.Inputs)
 
 	stages, err := orderJobStages(wf, opts.TargetJob)
 	if err != nil {
@@ -279,14 +254,13 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 	jobStates := make(map[string]llb.State, len(wf.Jobs))
 	jobImages := make(map[string]string, len(wf.Jobs))
 	hasDependents := make(map[string]bool, len(wf.Jobs))
-	for id, j := range wf.Jobs {
+	for _, j := range wf.Jobs {
 		if j == nil {
 			continue
 		}
 		for _, dep := range j.Needs() {
 			hasDependents[dep] = true
 		}
-		_ = id
 	}
 
 	for _, stage := range stages {
@@ -357,42 +331,32 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 		if !ok {
 			return nil, fmt.Errorf("target job %q not found", opts.TargetJob)
 		}
-		var imgCfg *ocispecs.Image
-		if opts.MetaResolver != nil && jobImages[opts.TargetJob] != "" {
-			imgCfg = resolveOCIImageConfig(ctx, opts.MetaResolver, jobImages[opts.TargetJob])
-		}
+		img := jobImages[opts.TargetJob]
 		return &Result{
 			State:       st,
-			ImageConfig: imgCfg,
+			ImageConfig: resolveOCIImageConfig(ctx, opts.MetaResolver, img),
 			JobID:       opts.TargetJob,
-			Image:       jobImages[opts.TargetJob],
+			Image:       img,
 		}, nil
 	}
 
-	// Collect all leaf jobs (jobs that no other job depends on) so every branch
-	// of the DAG is executed in parallel without any llb.Merge file conflicts.
 	var leafIDs []string
-	var leafStates []llb.State
-	for id, st := range jobStates {
+	for id := range jobStates {
 		if !hasDependents[id] {
 			leafIDs = append(leafIDs, id)
 		}
-		_ = st
 	}
 	sort.Strings(leafIDs)
+	leafStates := make([]llb.State, 0, len(leafIDs))
 	for _, id := range leafIDs {
 		leafStates = append(leafStates, jobStates[id])
 	}
 
 	if len(leafStates) == 1 {
 		img := jobImages[leafIDs[0]]
-		var imgCfg *ocispecs.Image
-		if opts.MetaResolver != nil && img != "" {
-			imgCfg = resolveOCIImageConfig(ctx, opts.MetaResolver, img)
-		}
 		return &Result{
 			State:       leafStates[0],
-			ImageConfig: imgCfg,
+			ImageConfig: resolveOCIImageConfig(ctx, opts.MetaResolver, img),
 			JobID:       leafIDs[0],
 			Image:       img,
 		}, nil
@@ -411,23 +375,20 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 // aggregateParallelStates joins independent parallel job/matrix states into a
 // single LLB state by mounting each readonly into a lightweight barrier step.
 // Unlike llb.Merge, this never fails with file conflicts when parallel jobs use
-// different base images (e.g. alpine + ubuntu + golang).
+// different base images (e.g. alpine + ubuntu + busybox).
 func aggregateParallelStates(baseImage, label string, names []string, states []llb.State, opts Options) llb.State {
 	runOpts := []llb.RunOption{
 		llb.Args([]string{"/bin/sh", "-e", "-c", buildAggregateScript(names)}),
 		llb.WithCustomName(fmt.Sprintf("[draxel] finalize %s (%s)", label, strings.Join(names, ", "))),
 	}
 	for i, st := range states {
-		mountPath := fmt.Sprintf("/.draxel/results/%s", sanitizePathSegment(names[i]))
-		runOpts = append(runOpts, llb.AddMount(mountPath, st, llb.Readonly))
+		runOpts = append(runOpts, llb.AddMount(
+			fmt.Sprintf("/.draxel/results/%s", sanitizePathSegment(names[i])),
+			st,
+			llb.Readonly,
+		))
 	}
-	baseOpts := []llb.ImageOption{
-		llb.WithCustomName(fmt.Sprintf("[draxel] aggregator %s", baseImage)),
-	}
-	if opts.MetaResolver != nil {
-		baseOpts = append(baseOpts, llb.WithMetaResolver(opts.MetaResolver))
-	}
-	return llb.Image(baseImage, baseOpts...).Run(runOpts...).Root()
+	return llb.Image(baseImage, withMetaOpts(opts, fmt.Sprintf("[draxel] aggregator %s", baseImage))...).Run(runOpts...).Root()
 }
 
 func buildAggregateScript(names []string) string {
@@ -460,16 +421,7 @@ func transpileReusableWorkflow(
 		return nil, fmt.Errorf("failed to read reusable workflow %q: %w", wfPath, err)
 	}
 
-	parentEnv := make(map[string]string)
-	for k, v := range parentWF.Env {
-		parentEnv[k] = v
-	}
-	for k, v := range opts.Env {
-		parentEnv[k] = v
-	}
-	for k, v := range decodeEnvNode(job.Env) {
-		parentEnv[k] = v
-	}
+	parentEnv := mergeMaps(parentWF.Env, opts.Env, safeJobEnv(job))
 	parentRun := &model.Run{Workflow: parentWF, JobID: jobID}
 	parentInterp := exprparser.NewInterpeter(&exprparser.EvaluationEnvironment{
 		Github: opts.GitHubContext,
@@ -482,6 +434,12 @@ func transpileReusableWorkflow(
 	childOpts := opts
 	childOpts.WorkflowPath = wfPath
 	childOpts.TargetJob = ""
+	childOpts.EnforceTriggers = false
+	childOpts.Branch = ""
+	childOpts.Tag = ""
+	childOpts.ChangedFiles = nil
+	childOpts.EventAction = ""
+
 	childInputs := make(map[string]string, len(job.With))
 	for k, v := range job.With {
 		childInputs[k] = interpolateString(parentInterp, fmt.Sprint(v))
@@ -491,8 +449,7 @@ func transpileReusableWorkflow(
 	if !job.InheritSecrets() {
 		var childSecrets []string
 		for k, v := range job.Secrets() {
-			refs := extractSecretRefs(v)
-			if len(refs) > 0 {
+			if refs := extractSecretRefs(v); len(refs) > 0 {
 				childSecrets = append(childSecrets, refs...)
 			} else {
 				childSecrets = append(childSecrets, k)
@@ -523,22 +480,15 @@ func getJobMatrixes(job *model.Job) ([]map[string]any, error) {
 	if job.Strategy == nil || job.Strategy.RawMatrix.Kind == 0 {
 		return []map[string]any{nil}, nil
 	}
-	var err error
-	decodeNodeMu.Lock()
-	prev := model.OnDecodeNodeError
-	model.OnDecodeNodeError = func(node yaml.Node, out any, e error) {
-		err = fmt.Errorf("failed to decode matrix node at line %d: %w", node.Line, e)
-	}
-	matrices, mErr := job.GetMatrixes()
-	model.OnDecodeNodeError = prev
-	decodeNodeMu.Unlock()
-	if mErr != nil {
-		return nil, mErr
-	}
+	var matrices []map[string]any
+	err := withDecodeGuard(func() error {
+		var mErr error
+		matrices, mErr = job.GetMatrixes()
+		return mErr
+	})
 	if err != nil {
 		// Real-world workflows frequently use dynamic `${{ fromJSON(...) }}` matrix
-		// axes that can only be resolved at runtime. Fall back to a single variant
-		// rather than failing transpilation when the raw matrix contains expressions.
+		// axes that can only be resolved at runtime. Fall back to a single variant.
 		if strings.Contains(err.Error(), "${{") {
 			return []map[string]any{nil}, nil
 		}
@@ -564,12 +514,10 @@ func orderJobStages(wf *model.Workflow, targetJob string) ([][]string, error) {
 				return
 			}
 			included[id] = true
-			job := wf.GetJob(id)
-			if job == nil {
-				return
-			}
-			for _, dep := range job.Needs() {
-				mark(dep)
+			if job := wf.GetJob(id); job != nil {
+				for _, dep := range job.Needs() {
+					mark(dep)
+				}
 			}
 		}
 		mark(targetJob)
@@ -652,19 +600,9 @@ func transpileJob(
 	depStates map[string]llb.State,
 	opts Options,
 ) (llb.State, string, error) {
-	// Merge workflow-level, option-level, and job-level env.
-	env := make(map[string]string)
-	for k, v := range wf.Env {
-		env[k] = v
-	}
-	for k, v := range opts.Env {
-		env[k] = v
-	}
-	for k, v := range decodeEnvNode(job.Env) {
-		env[k] = v
-	}
-
+	env := mergeMaps(wf.Env, opts.Env, safeJobEnv(job))
 	baseJobID := strings.Split(jobID, "[")[0]
+
 	if meta != nil {
 		if meta.RunName != "" {
 			env["GITHUB_RUN_NAME"] = meta.RunName
@@ -684,23 +622,24 @@ func transpileJob(
 		}
 	}
 
-	ghCtx := opts.GitHubContext
-	if ghCtx == nil {
-		ghCtx = &model.GithubContext{
-			EventName: opts.Event,
-			Workspace: opts.WorkspaceDir,
-			Job:       jobID,
-		}
-	} else {
-		cp := *ghCtx
-		cp.Job = jobID
-		if cp.EventName == "" {
-			cp.EventName = opts.Event
-		}
-		if cp.Workspace == "" {
-			cp.Workspace = opts.WorkspaceDir
-		}
-		ghCtx = &cp
+	ghCtx := buildGitHubContext(jobID, opts)
+	env["CI"] = "true"
+	env["GITHUB_ACTIONS"] = "true"
+	env["GITHUB_EVENT_NAME"] = ghCtx.EventName
+	env["GITHUB_JOB"] = jobID
+	env["RUNNER_OS"] = "Linux"
+	env["RUNNER_TEMP"] = "/tmp"
+	if ghCtx.Repository != "" {
+		env["GITHUB_REPOSITORY"] = ghCtx.Repository
+	}
+	if ghCtx.Ref != "" {
+		env["GITHUB_REF"] = ghCtx.Ref
+	}
+	if ghCtx.Sha != "" {
+		env["GITHUB_SHA"] = ghCtx.Sha
+	}
+	if ghCtx.Actor != "" {
+		env["GITHUB_ACTOR"] = ghCtx.Actor
 	}
 
 	evalEnv := &exprparser.EvaluationEnvironment{
@@ -710,10 +649,7 @@ func transpileJob(
 		Vars:   opts.Vars,
 		Matrix: matrix,
 		Inputs: toAnyMap(opts.Inputs),
-		Runner: map[string]any{
-			"os":   "Linux",
-			"temp": "/tmp",
-		},
+		Runner: map[string]any{"os": "Linux", "temp": "/tmp"},
 	}
 	for _, j := range wf.Jobs {
 		if j != nil && j.Result == "" {
@@ -721,28 +657,11 @@ func transpileJob(
 		}
 	}
 	runCtx := &model.Run{Workflow: wf, JobID: baseJobID}
-	jobInterp := exprparser.NewInterpeter(evalEnv, exprparser.Config{
-		Run:        runCtx,
-		WorkingDir: opts.WorkspaceDir,
-		Context:    "job",
-	})
-	interp := exprparser.NewInterpeter(evalEnv, exprparser.Config{
-		Run:        runCtx,
-		WorkingDir: opts.WorkspaceDir,
-		Context:    "step",
-	})
+	jobInterp := exprparser.NewInterpeter(evalEnv, exprparser.Config{Run: runCtx, WorkingDir: opts.WorkspaceDir, Context: "job"})
+	interp := exprparser.NewInterpeter(evalEnv, exprparser.Config{Run: runCtx, WorkingDir: opts.WorkspaceDir, Context: "step"})
 
-	// Interpolate matrix/env in image name.
-	rawImage := resolveJobImage(job, opts)
-	image := interpolateString(interp, rawImage)
-
-	imgOpts := []llb.ImageOption{
-		llb.WithCustomName(fmt.Sprintf("[%s] pull %s", jobID, image)),
-	}
-	if opts.MetaResolver != nil {
-		imgOpts = append(imgOpts, llb.WithMetaResolver(opts.MetaResolver))
-	}
-	st := llb.Image(image, imgOpts...)
+	image := interpolateString(interp, resolveJobImage(job, opts))
+	st := llb.Image(image, withMetaOpts(opts, fmt.Sprintf("[%s] pull %s", jobID, image))...)
 
 	workDir := opts.WorkspaceDir
 	if job.Defaults.Run.WorkingDirectory != "" {
@@ -756,7 +675,6 @@ func transpileJob(
 		defaultShell = wf.Defaults.Run.Shell
 	}
 
-	// Apply container.env, container.options, and container.volumes if specified.
 	var activeCaches []CacheMountSpec
 	var jobNetMode *pb.NetMode
 	if opts.NetworkMode != "" {
@@ -799,7 +717,6 @@ func transpileJob(
 		st = st.Network(*jobNetMode)
 	}
 
-	// Interpolate job-level env values now that matrix/inputs are ready.
 	for k, v := range env {
 		if !secretRefPattern.MatchString(v) {
 			env[k] = interpolateString(interp, v)
@@ -831,23 +748,21 @@ func transpileJob(
 		}
 	}
 
+	defaultTimeout := job.TimeoutMinutes
 	for i, step := range job.Steps {
 		if step == nil {
 			continue
 		}
 		var err error
-		st, activeCaches, err = transpileStep(ctx, jobID, i, step, st, srcState, depStates, env, workDir, defaultShell, interp, activeCaches, opts)
+		st, activeCaches, err = transpileStep(ctx, jobID, i, step, st, srcState, depStates, env, workDir, defaultShell, defaultTimeout, interp, activeCaches, opts)
 		if err != nil {
 			return llb.Scratch(), image, err
 		}
 	}
 
-	// Materialize job-level `outputs:` mappings into /tmp/github_output so
-	// downstream `needs.<job>.outputs.<key>` references resolve cleanly.
 	if len(job.Outputs) > 0 {
 		st = emitJobOutputs(jobID, job.Outputs, st, workDir)
 	}
-
 	return st, image, nil
 }
 
@@ -862,6 +777,7 @@ func transpileStep(
 	jobEnv map[string]string,
 	workDir string,
 	defaultShell string,
+	defaultTimeout string,
 	interp exprparser.Interpreter,
 	activeCaches []CacheMountSpec,
 	opts Options,
@@ -882,40 +798,30 @@ func transpileStep(
 	}
 	stepName = interpolateString(interp, stepName)
 
-	stepEnv := decodeEnvNode(step.Env)
-	mergedEnv := make(map[string]string, len(jobEnv)+len(stepEnv))
-	for k, v := range jobEnv {
-		mergedEnv[k] = v
-	}
-
-	// Track secret env bindings: envVarName -> secretID.
+	stepEnv := safeStepEnv(step)
+	mergedEnv := mergeMaps(jobEnv)
 	secretEnvBindings := make(map[string]string)
-	for k, v := range mergedEnv {
+
+	extractSecretBinding := func(k, v string) bool {
 		if refs := extractSecretRefs(v); len(refs) == 1 && strings.TrimSpace(v) == "${{ secrets."+refs[0]+" }}" {
 			secretEnvBindings[k] = refs[0]
 			delete(mergedEnv, k)
+			return true
 		}
+		return false
+	}
+	for k, v := range mergedEnv {
+		extractSecretBinding(k, v)
 	}
 	for k, v := range stepEnv {
-		if refs := extractSecretRefs(v); len(refs) == 1 && strings.TrimSpace(v) == "${{ secrets."+refs[0]+" }}" {
-			secretEnvBindings[k] = refs[0]
-			delete(mergedEnv, k)
-		} else {
+		if !extractSecretBinding(k, v) {
 			mergedEnv[k] = interpolateString(interp, v)
 		}
 	}
 
-	// Handle `actions/checkout@*`
+	// `actions/checkout@*`
 	if strings.HasPrefix(step.Uses, "actions/checkout") {
-		destDir := workDir
-		if p := interpolateString(interp, step.With["path"]); p != "" {
-			if path.IsAbs(p) {
-				destDir = p
-			} else {
-				destDir = path.Join(workDir, p)
-			}
-		}
-
+		destDir := resolvePath(workDir, interpolateString(interp, step.With["path"]))
 		checkoutSrc := srcState
 		if repo := interpolateString(interp, step.With["repository"]); repo != "" {
 			ref := interpolateString(interp, step.With["ref"])
@@ -925,7 +831,6 @@ func transpileStep(
 			}
 			checkoutSrc = llb.Git(repoURL, ref, llb.WithCustomName(fmt.Sprintf("[%s] git %s@%s", jobID, repo, ref)))
 		}
-
 		st = st.File(
 			llb.Copy(checkoutSrc, "/", destDir, &llb.CopyInfo{
 				CopyDirContentsOnly: true,
@@ -936,7 +841,7 @@ func transpileStep(
 		return st, activeCaches, nil
 	}
 
-	// Handle `actions/cache@*` using real BuildKit persistent cache mounts.
+	// `actions/cache@*` -> persistent BuildKit cache mounts.
 	if isCacheAction(step.Uses) {
 		rawPaths := interpolateString(interp, step.With["path"])
 		key := interpolateString(interp, step.With["key"])
@@ -944,30 +849,24 @@ func transpileStep(
 			key = "draxel-cache"
 		}
 		for _, p := range strings.Split(rawPaths, "\n") {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
+			if p = strings.TrimSpace(p); p != "" {
+				target := resolvePath(workDir, p)
+				activeCaches = append(activeCaches, CacheMountSpec{
+					ID:   sanitizeCacheID(jobID, key, target),
+					Path: target,
+				})
 			}
-			target := p
-			if !path.IsAbs(target) {
-				target = path.Join(workDir, strings.TrimPrefix(target, "./"))
-			}
-			activeCaches = append(activeCaches, CacheMountSpec{
-				ID:   sanitizeCacheID(jobID, key, target),
-				Path: target,
-			})
 		}
 		return st, activeCaches, nil
 	}
 
-	// Handle `actions/setup-go`, `actions/setup-node`, `actions/setup-python`
-	// by attaching persistent BuildKit cache mounts for their package caches.
+	// `actions/setup-{go,node,python}` -> persistent BuildKit cache mounts.
 	if extraCaches := setupActionCacheMounts(jobID, step.Uses); len(extraCaches) > 0 {
 		activeCaches = append(activeCaches, extraCaches...)
 		return st, activeCaches, nil
 	}
 
-	// Handle `actions/upload-artifact@*` purely inside the job LLB state.
+	// `actions/upload-artifact@*` -> pure LLB artifact dir.
 	if strings.HasPrefix(step.Uses, "actions/upload-artifact") {
 		artName := interpolateString(interp, step.With["name"])
 		if artName == "" {
@@ -985,44 +884,29 @@ func transpileStep(
 		return st, activeCaches, nil
 	}
 
-	// Handle `actions/download-artifact@*` by copying from upstream `needs` job states.
+	// `actions/download-artifact@*` -> copy from upstream `needs` job states.
 	if strings.HasPrefix(step.Uses, "actions/download-artifact") {
 		artName := interpolateString(interp, step.With["name"])
-		destDir := workDir
-		if p := interpolateString(interp, step.With["path"]); p != "" {
-			if path.IsAbs(p) {
-				destDir = p
-			} else {
-				destDir = path.Join(workDir, p)
-			}
-		}
+		destDir := resolvePath(workDir, interpolateString(interp, step.With["path"]))
 		runOpts := []llb.RunOption{
 			llb.Args([]string{"/bin/sh", "-e", "-c", buildDownloadArtifactScript(artName, destDir, depStates)}),
 			llb.Dir(workDir),
 			llb.WithCustomName(fmt.Sprintf("[%s] download-artifact %s", jobID, artName)),
 		}
-		var depIDs []string
-		for k := range depStates {
-			depIDs = append(depIDs, k)
-		}
-		sort.Strings(depIDs)
-		for _, depID := range depIDs {
-			runOpts = append(runOpts, llb.AddMount(
-				fmt.Sprintf("/.draxel/needs/%s", sanitizePathSegment(depID)),
-				depStates[depID],
-				llb.Readonly,
-			))
-		}
+		runOpts = appendDepMounts(runOpts, depStates, nil)
 		st = st.Run(runOpts...).Root()
 		return st, activeCaches, nil
 	}
 
-	// Handle `run:` steps.
+	// `run:` steps.
 	if step.Run != "" {
-		rawInterp := rewriteRuntimeRefsForShell(interpolateString(interp, step.Run))
-		cmd := rewriteSecretRefsForShell(rawInterp)
+		cmd := rewriteSecretRefsForShell(rewriteRuntimeRefsForShell(interpolateString(interp, step.Run)))
 		continueOnErr := evalContinueOnError(interp, step.RawContinueOnError)
-		if mins, ok := parseTimeoutMinutes(step.TimeoutMinutes); ok {
+		timeoutRaw := step.TimeoutMinutes
+		if timeoutRaw == "" {
+			timeoutRaw = defaultTimeout
+		}
+		if mins, ok := parseTimeoutMinutes(timeoutRaw); ok {
 			escaped := strings.ReplaceAll(cmd, "'", `'\''`)
 			cmd = fmt.Sprintf("if command -v timeout >/dev/null 2>&1; then timeout %dm /bin/sh -e -c '%s'; else /bin/sh -e -c '%s'; fi", mins, escaped, escaped)
 		}
@@ -1032,111 +916,42 @@ func transpileStep(
 			cmd = fmt.Sprintf("(%s) || true", cmd)
 		}
 
-		// Wrap command to persist GITHUB_ENV / GITHUB_PATH across steps in the same job.
-		wrappedCmd := wrapWithGitHubEnv(cmd)
-
 		shell := step.Shell
 		if shell == "" {
 			shell = defaultShell
 		}
 
-		runOpts := []llb.RunOption{
-			llb.Args(shellArgs(shell, wrappedCmd)),
-			llb.WithCustomName(fmt.Sprintf("[%s] %s", jobID, stepName)),
-		}
-
-		stepDir := workDir
-		if step.WorkingDirectory != "" {
-			stepDir = interpolateString(interp, step.WorkingDirectory)
-			if !path.IsAbs(stepDir) {
-				stepDir = path.Join(workDir, stepDir)
-			}
-		}
-		runOpts = append(runOpts, llb.Dir(stepDir))
-
+		stepDir := resolvePath(workDir, interpolateString(interp, step.WorkingDirectory))
 		mergedEnv["GITHUB_WORKSPACE"] = workDir
 		mergedEnv["GITHUB_ENV"] = "/tmp/github_env"
 		mergedEnv["GITHUB_PATH"] = "/tmp/github_path"
 		mergedEnv["GITHUB_OUTPUT"] = "/tmp/github_output"
 		mergedEnv["GITHUB_STEP_SUMMARY"] = "/tmp/github_step_summary"
 
-		keys := make([]string, 0, len(mergedEnv))
-		for k := range mergedEnv {
-			keys = append(keys, k)
+		runOpts := []llb.RunOption{
+			llb.Args(shellArgs(shell, wrapWithGitHubEnv(cmd))),
+			llb.Dir(stepDir),
+			llb.WithCustomName(fmt.Sprintf("[%s] %s", jobID, stepName)),
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			runOpts = append(runOpts, llb.AddEnv(k, mergedEnv[k]))
-		}
-
-		// Mount explicit BuildKit cache mounts added by earlier `actions/cache` steps.
-		for _, cm := range activeCaches {
-			runOpts = append(runOpts, llb.AddMount(
-				cm.Path,
-				llb.Scratch(),
-				llb.AsPersistentCacheDir(cm.ID, llb.CacheMountShared),
-			))
-		}
-
-		// Mount any upstream `needs` job states referenced via `${{ needs.<job>.outputs.* }}`.
-		for _, depID := range extractNeedsOutputJobs(step.Run, stepEnv) {
-			if ds, ok := depStates[depID]; ok {
-				runOpts = append(runOpts, llb.AddMount(
-					fmt.Sprintf("/.draxel/needs/%s", sanitizePathSegment(depID)),
-					ds,
-					llb.Readonly,
-				))
-			}
-		}
-
-		// Forward SSH agent sockets when configured.
-		for _, sshID := range opts.SSH {
-			runOpts = append(runOpts, llb.AddSSHSocket(llb.SSHID(sshID), llb.SSHOptional))
-		}
-
-		// Mount secrets both at /run/secrets/<id> and as env vars via SecretAsEnvName.
-		allSecrets := collectSecrets(step.Run, stepEnv, jobEnv, opts.Secrets)
-		for _, secretID := range allSecrets {
-			secOpts := []llb.SecretOption{
-				llb.SecretID(secretID),
-				llb.SecretAsEnvName(secretID),
-			}
-			if !containsString(opts.Secrets, secretID) {
-				secOpts = append(secOpts, llb.SecretOptional)
-			}
-			runOpts = append(runOpts, llb.AddSecret(fmt.Sprintf("/run/secrets/%s", secretID), secOpts...))
-		}
-		// Bind remapped env keys like `env: { API_TOKEN: "${{ secrets.PROD_TOKEN }}" }`.
-		var bindingKeys []string
-		for k := range secretEnvBindings {
-			bindingKeys = append(bindingKeys, k)
-		}
-		sort.Strings(bindingKeys)
-		for _, envName := range bindingKeys {
-			secretID := secretEnvBindings[envName]
-			secOpts := []llb.SecretOption{
-				llb.SecretID(secretID),
-				llb.SecretAsEnvName(envName),
-			}
-			if !containsString(opts.Secrets, secretID) {
-				secOpts = append(secOpts, llb.SecretOptional)
-			}
-			runOpts = append(runOpts, llb.AddSecret(fmt.Sprintf("/run/secrets/%s", envName), secOpts...))
-		}
+		runOpts = appendSortedEnv(runOpts, mergedEnv)
+		runOpts = appendCacheMounts(runOpts, activeCaches)
+		runOpts = appendDepMounts(runOpts, depStates, extractNeedsOutputJobs(step.Run, stepEnv))
+		runOpts = appendSSH(runOpts, opts.SSH)
+		runOpts = appendSecrets(runOpts, collectSecrets(step.Run, stepEnv, jobEnv, opts.Secrets), secretEnvBindings, opts.Secrets)
 
 		st = st.Run(runOpts...).Root()
 		return st, activeCaches, nil
 	}
 
-	// Handle `uses: docker://<image>` steps natively in BuildKit.
+	// `uses: docker://<image>`
 	if strings.HasPrefix(step.Uses, "docker://") {
 		img := strings.TrimPrefix(step.Uses, "docker://")
 		return transpileDockerActionStep(jobID, stepName, img, step, st, workDir, mergedEnv, secretEnvBindings, interp, activeCaches, opts), activeCaches, nil
 	}
 
-	// Handle local composite or docker actions (`uses: ./path/to/action`).
+	// Local composite or docker actions (`uses: ./path/to/action`).
 	if strings.HasPrefix(step.Uses, "./") && opts.ReadFile != nil {
-		return transpileLocalActionStep(ctx, jobID, idx, stepName, step, st, srcState, workDir, defaultShell, mergedEnv, interp, activeCaches, opts)
+		return transpileLocalActionStep(ctx, jobID, idx, stepName, step, st, srcState, workDir, defaultShell, defaultTimeout, mergedEnv, interp, activeCaches, opts)
 	}
 
 	if step.Uses != "" {
@@ -1145,7 +960,6 @@ func transpileStep(
 			llb.WithCustomName(fmt.Sprintf("[%s] uses %s", jobID, step.Uses)),
 		).Root()
 	}
-
 	return st, activeCaches, nil
 }
 
@@ -1160,13 +974,7 @@ func transpileDockerActionStep(
 	activeCaches []CacheMountSpec,
 	opts Options,
 ) llb.State {
-	imgOpts := []llb.ImageOption{
-		llb.WithCustomName(fmt.Sprintf("[%s] pull %s", jobID, image)),
-	}
-	if opts.MetaResolver != nil {
-		imgOpts = append(imgOpts, llb.WithMetaResolver(opts.MetaResolver))
-	}
-	actionImg := llb.Image(image, imgOpts...)
+	actionImg := llb.Image(image, withMetaOpts(opts, fmt.Sprintf("[%s] pull %s", jobID, image))...)
 
 	var args []string
 	if ep := interpolateString(interp, step.With["entrypoint"]); ep != "" {
@@ -1179,44 +987,25 @@ func transpileDockerActionStep(
 		args = []string{"/bin/sh", "-c", "true"}
 	}
 
+	envCopy := mergeMaps(mergedEnv)
+	for k, v := range safeStepGetEnv(step) {
+		if _, ok := envCopy[k]; !ok {
+			envCopy[k] = interpolateString(interp, v)
+		}
+	}
+
 	runOpts := []llb.RunOption{
 		llb.Args(args),
 		llb.Dir(workDir),
 		llb.WithCustomName(fmt.Sprintf("[%s] %s", jobID, stepName)),
+		llb.AddMount(workDir, workspaceState),
 	}
+	runOpts = appendSortedEnv(runOpts, envCopy)
+	runOpts = appendCacheMounts(runOpts, activeCaches)
+	runOpts = appendSSH(runOpts, opts.SSH)
+	runOpts = appendSecrets(runOpts, nil, secretEnvBindings, opts.Secrets)
 
-	// Copy action env + INPUT_* from `with`.
-	for k, v := range step.GetEnv() {
-		if _, ok := mergedEnv[k]; !ok {
-			mergedEnv[k] = interpolateString(interp, v)
-		}
-	}
-	keys := make([]string, 0, len(mergedEnv))
-	for k := range mergedEnv {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		runOpts = append(runOpts, llb.AddEnv(k, mergedEnv[k]))
-	}
-	for envName, secretID := range secretEnvBindings {
-		runOpts = append(runOpts, llb.AddSecret(
-			fmt.Sprintf("/run/secrets/%s", envName),
-			llb.SecretID(secretID),
-			llb.SecretAsEnvName(envName),
-			llb.SecretOptional,
-		))
-	}
-	for _, cm := range activeCaches {
-		runOpts = append(runOpts, llb.AddMount(
-			cm.Path,
-			llb.Scratch(),
-			llb.AsPersistentCacheDir(cm.ID, llb.CacheMountShared),
-		))
-	}
-
-	execState := actionImg.Run(append(runOpts, llb.AddMount(workDir, workspaceState))...)
-	return execState.GetMount(workDir)
+	return actionImg.Run(runOpts...).GetMount(workDir)
 }
 
 func transpileLocalActionStep(
@@ -1229,6 +1018,7 @@ func transpileLocalActionStep(
 	srcState llb.State,
 	workDir string,
 	defaultShell string,
+	defaultTimeout string,
 	mergedEnv map[string]string,
 	interp exprparser.Interpreter,
 	activeCaches []CacheMountSpec,
@@ -1252,7 +1042,6 @@ func transpileLocalActionStep(
 		return st, activeCaches, fmt.Errorf("failed to parse local action %q: %w", step.Uses, err)
 	}
 
-	// Build inputs map with action defaults overridden by step.With.
 	inputs := make(map[string]any, len(action.Inputs)+len(step.With))
 	for k, def := range action.Inputs {
 		if def.Default != "" {
@@ -1265,16 +1054,9 @@ func transpileLocalActionStep(
 
 	switch action.Runs.Using {
 	case model.ActionRunsUsingComposite:
-		compEnv := make(map[string]string, len(mergedEnv)+len(action.Runs.Env))
-		for k, v := range mergedEnv {
-			compEnv[k] = v
-		}
-		for k, v := range action.Runs.Env {
-			compEnv[k] = v
-		}
+		compEnv := mergeMaps(mergedEnv, action.Runs.Env)
 		for k, v := range inputs {
-			key := "INPUT_" + strings.ToUpper(strings.ReplaceAll(k, "-", "_"))
-			compEnv[key] = fmt.Sprint(v)
+			compEnv["INPUT_"+strings.ToUpper(strings.ReplaceAll(k, "-", "_"))] = fmt.Sprint(v)
 		}
 		compInterp := exprparser.NewInterpeter(&exprparser.EvaluationEnvironment{
 			Job:    &model.JobContext{Status: "success"},
@@ -1288,27 +1070,40 @@ func transpileLocalActionStep(
 			if sub.Name == "" {
 				sub.Name = fmt.Sprintf("%s (%d)", stepName, j+1)
 			}
-			st, activeCaches, err = transpileStep(ctx, jobID, idx*100+j, &sub, st, srcState, nil, compEnv, workDir, defaultShell, compInterp, activeCaches, opts)
+			st, activeCaches, err = transpileStep(ctx, jobID, idx*100+j, &sub, st, srcState, nil, compEnv, workDir, defaultShell, defaultTimeout, compInterp, activeCaches, opts)
 			if err != nil {
 				return st, activeCaches, err
 			}
+		}
+
+		// Map composite action outputs back to the caller's step output file.
+		if step.ID != "" && len(action.Outputs) > 0 {
+			st = emitCompositeOutputs(jobID, step.ID, action.Outputs, st, workDir)
 		}
 		return st, activeCaches, nil
 
 	case model.ActionRunsUsingDocker:
 		if strings.HasPrefix(action.Runs.Image, "docker://") {
 			img := strings.TrimPrefix(action.Runs.Image, "docker://")
-			dockerStep := *step
-			if dockerStep.With == nil {
-				dockerStep.With = make(map[string]string)
+			runDockerPhase := func(phaseName, entrypoint string, args []string) {
+				dockerStep := *step
+				dockerStep.With = mergeMaps(step.With)
+				if entrypoint != "" {
+					dockerStep.With["entrypoint"] = entrypoint
+				}
+				if len(args) > 0 {
+					dockerStep.With["args"] = strings.Join(args, " ")
+				}
+				st = transpileDockerActionStep(jobID, phaseName, img, &dockerStep, st, workDir, mergedEnv, nil, interp, activeCaches, opts)
 			}
-			if action.Runs.Entrypoint != "" && dockerStep.With["entrypoint"] == "" {
-				dockerStep.With["entrypoint"] = action.Runs.Entrypoint
+			if action.Runs.PreEntrypoint != "" {
+				runDockerPhase(stepName+" (pre)", action.Runs.PreEntrypoint, nil)
 			}
-			if len(action.Runs.Args) > 0 && dockerStep.With["args"] == "" {
-				dockerStep.With["args"] = strings.Join(action.Runs.Args, " ")
+			runDockerPhase(stepName, action.Runs.Entrypoint, action.Runs.Args)
+			if action.Runs.PostEntrypoint != "" {
+				runDockerPhase(stepName+" (post)", action.Runs.PostEntrypoint, nil)
 			}
-			return transpileDockerActionStep(jobID, stepName, img, &dockerStep, st, workDir, mergedEnv, nil, interp, activeCaches, opts), activeCaches, nil
+			return st, activeCaches, nil
 		}
 	}
 
@@ -1319,6 +1114,204 @@ func transpileLocalActionStep(
 	return st, activeCaches, nil
 }
 
+// --- Shared DRY helpers ---
+
+func normalizeOptions(opts *Options) {
+	if opts.DefaultImage == "" {
+		opts.DefaultImage = DefaultRunnerImage
+	}
+	if opts.WorkspaceDir == "" {
+		opts.WorkspaceDir = DefaultWorkspaceDir
+	}
+	if opts.RunnerImageMap == nil {
+		opts.RunnerImageMap = DefaultRunnerImages()
+	}
+	if opts.Event == "" {
+		opts.Event = "push"
+	}
+}
+
+func withMetaOpts(opts Options, customName string) []llb.ImageOption {
+	imgOpts := []llb.ImageOption{llb.WithCustomName(customName)}
+	if opts.MetaResolver != nil {
+		imgOpts = append(imgOpts, llb.WithMetaResolver(opts.MetaResolver))
+	}
+	return imgOpts
+}
+
+func buildGitHubContext(jobID string, opts Options) *model.GithubContext {
+	if opts.GitHubContext == nil {
+		return &model.GithubContext{
+			EventName: opts.Event,
+			Workspace: opts.WorkspaceDir,
+			Job:       jobID,
+		}
+	}
+	cp := *opts.GitHubContext
+	cp.Job = jobID
+	if cp.EventName == "" {
+		cp.EventName = opts.Event
+	}
+	if cp.Workspace == "" {
+		cp.Workspace = opts.WorkspaceDir
+	}
+	return &cp
+}
+
+func collectWorkflowInputs(wf *model.Workflow, overrides map[string]string) map[string]string {
+	out := make(map[string]string, len(overrides))
+	if wd := wf.WorkflowDispatchConfig(); wd != nil {
+		for k, v := range wd.Inputs {
+			if v.Default != "" {
+				out[k] = v.Default
+			}
+		}
+	}
+	if wc := wf.WorkflowCallConfig(); wc != nil {
+		for k, v := range wc.Inputs {
+			if v.Default.Kind == yaml.ScalarNode && v.Default.Value != "" {
+				out[k] = v.Default.Value
+			}
+		}
+	}
+	for k, v := range overrides {
+		out[k] = v
+	}
+	return out
+}
+
+func sortedJobIDs(wf *model.Workflow) []string {
+	ids := wf.GetJobIDs()
+	sort.Strings(ids)
+	return ids
+}
+
+func mergeMaps(maps ...map[string]string) map[string]string {
+	out := make(map[string]string)
+	for _, m := range maps {
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func safeJobEnv(j *model.Job) map[string]string {
+	var env map[string]string
+	_ = withDecodeGuard(func() error {
+		env = j.Environment()
+		return nil
+	})
+	return env
+}
+
+func safeStepEnv(s *model.Step) map[string]string {
+	var env map[string]string
+	_ = withDecodeGuard(func() error {
+		env = s.Environment()
+		return nil
+	})
+	return env
+}
+
+func safeStepGetEnv(s *model.Step) map[string]string {
+	var env map[string]string
+	_ = withDecodeGuard(func() error {
+		env = s.GetEnv()
+		return nil
+	})
+	return env
+}
+
+func resolvePath(base, p string) string {
+	if p == "" {
+		return base
+	}
+	if path.IsAbs(p) {
+		return p
+	}
+	return path.Join(base, strings.TrimPrefix(p, "./"))
+}
+
+func appendSortedEnv(runOpts []llb.RunOption, env map[string]string) []llb.RunOption {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		runOpts = append(runOpts, llb.AddEnv(k, env[k]))
+	}
+	return runOpts
+}
+
+func appendCacheMounts(runOpts []llb.RunOption, caches []CacheMountSpec) []llb.RunOption {
+	for _, cm := range caches {
+		runOpts = append(runOpts, llb.AddMount(
+			cm.Path,
+			llb.Scratch(),
+			llb.AsPersistentCacheDir(cm.ID, llb.CacheMountShared),
+		))
+	}
+	return runOpts
+}
+
+func appendDepMounts(runOpts []llb.RunOption, depStates map[string]llb.State, filter []string) []llb.RunOption {
+	if len(depStates) == 0 {
+		return runOpts
+	}
+	ids := filter
+	if ids == nil {
+		ids = make([]string, 0, len(depStates))
+		for k := range depStates {
+			ids = append(ids, k)
+		}
+		sort.Strings(ids)
+	}
+	for _, depID := range ids {
+		if ds, ok := depStates[depID]; ok {
+			runOpts = append(runOpts, llb.AddMount(
+				fmt.Sprintf("/.draxel/needs/%s", sanitizePathSegment(depID)),
+				ds,
+				llb.Readonly,
+			))
+		}
+	}
+	return runOpts
+}
+
+func appendSSH(runOpts []llb.RunOption, sshIDs []string) []llb.RunOption {
+	for _, sshID := range sshIDs {
+		runOpts = append(runOpts, llb.AddSSHSocket(llb.SSHID(sshID), llb.SSHOptional))
+	}
+	return runOpts
+}
+
+func appendSecrets(runOpts []llb.RunOption, directIDs []string, bindings map[string]string, required []string) []llb.RunOption {
+	add := func(secretID, envName string) {
+		secOpts := []llb.SecretOption{
+			llb.SecretID(secretID),
+			llb.SecretAsEnvName(envName),
+		}
+		if !containsString(required, secretID) {
+			secOpts = append(secOpts, llb.SecretOptional)
+		}
+		runOpts = append(runOpts, llb.AddSecret(fmt.Sprintf("/run/secrets/%s", envName), secOpts...))
+	}
+	for _, secretID := range directIDs {
+		add(secretID, secretID)
+	}
+	var bindingKeys []string
+	for k := range bindings {
+		bindingKeys = append(bindingKeys, k)
+	}
+	sort.Strings(bindingKeys)
+	for _, envName := range bindingKeys {
+		add(bindings[envName], envName)
+	}
+	return runOpts
+}
+
 func wrapWithStepOutcome(stepID, cmd string, continueOnErr bool) string {
 	seg := sanitizePathSegment(stepID)
 	if continueOnErr {
@@ -1327,15 +1320,18 @@ if (
 %s
 ); then
   echo success > /tmp/draxel_steps/%s/outcome
+  echo success > /tmp/draxel_steps/%s/conclusion
 else
   echo failure > /tmp/draxel_steps/%s/outcome
+  echo success > /tmp/draxel_steps/%s/conclusion
 fi
-if [ -f /tmp/github_output ]; then cp /tmp/github_output /tmp/draxel_steps/%s/outputs; fi`, seg, cmd, seg, seg, seg)
+if [ -f /tmp/github_output ]; then cp /tmp/github_output /tmp/draxel_steps/%s/outputs; fi`, seg, cmd, seg, seg, seg, seg, seg)
 	}
 	return fmt.Sprintf(`mkdir -p /tmp/draxel_steps/%s
 %s
 echo success > /tmp/draxel_steps/%s/outcome
-if [ -f /tmp/github_output ]; then cp /tmp/github_output /tmp/draxel_steps/%s/outputs; fi`, seg, cmd, seg, seg)
+echo success > /tmp/draxel_steps/%s/conclusion
+if [ -f /tmp/github_output ]; then cp /tmp/github_output /tmp/draxel_steps/%s/outputs; fi`, seg, cmd, seg, seg, seg)
 }
 
 func setupActionCacheMounts(jobID, uses string) []CacheMountSpec {
@@ -1380,8 +1376,7 @@ func emitJobOutputs(jobID string, outputs map[string]string, st llb.State, workD
 	b.WriteString("__draxel_kv() { [ -f \"$1\" ] && grep -E \"^$2=\" \"$1\" | tail -n1 | cut -d= -f2- || true; }\n")
 	b.WriteString("touch /tmp/github_output\n")
 	for _, k := range keys {
-		val := rewriteRuntimeRefsForShell(outputs[k])
-		fmt.Fprintf(&b, "printf '%%s=%%s\\n' %q \"%s\" >> /tmp/github_output\n", k, val)
+		fmt.Fprintf(&b, "printf '%%s=%%s\\n' %q \"%s\" >> /tmp/github_output\n", k, rewriteRuntimeRefsForShell(outputs[k]))
 	}
 	return st.Run(
 		llb.Args([]string{"/bin/sh", "-e", "-c", b.String()}),
@@ -1390,25 +1385,41 @@ func emitJobOutputs(jobID string, outputs map[string]string, st llb.State, workD
 	).Root()
 }
 
+func emitCompositeOutputs(jobID, stepID string, outputs map[string]model.Output, st llb.State, workDir string) llb.State {
+	seg := sanitizePathSegment(stepID)
+	var keys []string
+	for k := range outputs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("__draxel_kv() { [ -f \"$1\" ] && grep -E \"^$2=\" \"$1\" | tail -n1 | cut -d= -f2- || true; }\n")
+	fmt.Fprintf(&b, "mkdir -p '/tmp/draxel_steps/%s'\n", seg)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "printf '%%s=%%s\\n' %q \"%s\" >> '/tmp/draxel_steps/%s/outputs'\n", k, rewriteRuntimeRefsForShell(outputs[k].Value), seg)
+	}
+	return st.Run(
+		llb.Args([]string{"/bin/sh", "-e", "-c", b.String()}),
+		llb.Dir(workDir),
+		llb.WithCustomName(fmt.Sprintf("[%s] export %s outputs", jobID, stepID)),
+	).Root()
+}
+
 func buildUploadArtifactScript(artName, rawPath, workDir string) string {
 	seg := sanitizePathSegment(artName)
 	var b strings.Builder
 	fmt.Fprintf(&b, "DEST='/tmp/draxel_artifacts/%s'\nrm -rf \"$DEST\" && mkdir -p \"$DEST\"\n", seg)
 	for _, p := range strings.Split(rawPath, "\n") {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+		if p = strings.TrimSpace(p); p != "" {
+			full := resolvePath(workDir, p)
+			fmt.Fprintf(&b, "if [ -e %q ]; then cp -a %q \"$DEST/\"; fi\n", full, full)
 		}
-		if !path.IsAbs(p) {
-			p = path.Join(workDir, strings.TrimPrefix(p, "./"))
-		}
-		fmt.Fprintf(&b, "if [ -e %q ]; then cp -a %q \"$DEST/\"; fi\n", p, p)
 	}
 	return b.String()
 }
 
 func buildDownloadArtifactScript(artName, destDir string, depStates map[string]llb.State) string {
-	var depIDs []string
+	depIDs := make([]string, 0, len(depStates))
 	for k := range depStates {
 		depIDs = append(depIDs, k)
 	}
@@ -1435,6 +1446,10 @@ func rewriteRuntimeRefsForShell(s string) string {
 	s = stepOutcomePattern.ReplaceAllStringFunc(s, func(m string) string {
 		sub := stepOutcomePattern.FindStringSubmatch(m)
 		return fmt.Sprintf("$(cat /tmp/draxel_steps/%s/outcome 2>/dev/null || echo skipped)", sanitizePathSegment(sub[1]))
+	})
+	s = stepConclusionPattern.ReplaceAllStringFunc(s, func(m string) string {
+		sub := stepConclusionPattern.FindStringSubmatch(m)
+		return fmt.Sprintf("$(cat /tmp/draxel_steps/%s/conclusion 2>/dev/null || echo skipped)", sanitizePathSegment(sub[1]))
 	})
 	s = needsOutputPattern.ReplaceAllStringFunc(s, func(m string) string {
 		sub := needsOutputPattern.FindStringSubmatch(m)
@@ -1483,6 +1498,10 @@ func shellArgs(shell, cmd string) []string {
 		return []string{"/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", cmd}
 	case "python", "python3":
 		return []string{"python3", "-c", cmd}
+	case "pwsh":
+		return []string{"pwsh", "-Command", cmd}
+	case "powershell":
+		return []string{"powershell", "-Command", cmd}
 	case "sh", "":
 		return []string{"/bin/sh", "-e", "-c", cmd}
 	default:
@@ -1600,8 +1619,7 @@ func sanitizeCacheID(jobID, key, target string) string {
 }
 
 func sanitizePathSegment(s string) string {
-	replacer := strings.NewReplacer("/", "_", "[", "_", "]", "_", ":", "_", " ", "_")
-	return replacer.Replace(s)
+	return strings.NewReplacer("/", "_", "[", "_", "]", "_", ":", "_", " ", "_").Replace(s)
 }
 
 func containsString(list []string, s string) bool {
@@ -1624,23 +1642,16 @@ func toAnyMap(in map[string]string) map[string]any {
 	return out
 }
 
-func decodeEnvNode(node yaml.Node) map[string]string {
-	if node.Kind == 0 {
-		return nil
-	}
-	var out map[string]string
-	if err := node.Decode(&out); err != nil {
-		return nil
-	}
-	return out
-}
-
 func interpolateString(interp exprparser.Interpreter, s string) string {
 	if interp == nil || !strings.Contains(s, "${{") {
 		return s
 	}
 	return exprRefPattern.ReplaceAllStringFunc(s, func(match string) string {
-		if secretRefPattern.MatchString(match) || stepOutputRefPattern.MatchString(match) || stepOutcomePattern.MatchString(match) || needsOutputPattern.MatchString(match) {
+		if secretRefPattern.MatchString(match) ||
+			stepOutputRefPattern.MatchString(match) ||
+			stepOutcomePattern.MatchString(match) ||
+			stepConclusionPattern.MatchString(match) ||
+			needsOutputPattern.MatchString(match) {
 			return match
 		}
 		res, err := interp.Evaluate(match, exprparser.DefaultStatusCheckNone)

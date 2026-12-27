@@ -2,30 +2,37 @@
 
 Draxel is a **BuildKit frontend** that transpiles **GitHub Actions YAML** workflows into pure **BuildKit LLB** graphs. It never invokes the Docker CLI or `act/pkg/runner` — you keep familiar workflow syntax and execute everything on BuildKit with:
 
-- **Smarter caching**: reuse results for steps whose inputs haven't changed (including `actions/cache` → persistent BuildKit cache mounts).
+- **Smarter caching**: reuse results for steps whose inputs haven't changed (`actions/cache`, `actions/setup-go`, `actions/setup-node`, `actions/setup-python`, and named `container.volumes` → persistent BuildKit cache mounts).
 - **Parallel execution**: independent jobs and `strategy.matrix` variants execute concurrently across different base images without `llb.Merge` conflicts.
-- **Portability**: run workflows anywhere BuildKit runs (`buildctl`, `docker buildx`, Lima BuildKit, remote BuildKit daemons).
+- **Portability**: run workflows wherever BuildKit runs (`buildctl`, `docker buildx`, Lima BuildKit, remote BuildKit daemons).
 - **Consistency**: isolated container-based execution.
 - **Shareable cache**: import and export build cache between machines.
 
 Draxel reuses:
-- [`github.com/nektos/act`](https://github.com/nektos/act) (`pkg/model`, `pkg/exprparser`, `pkg/schema`) for workflow/action YAML parsing, matrix expansion, and `${{ }}` expression evaluation.
+- [`github.com/nektos/act`](https://github.com/nektos/act) (`pkg/model`, `pkg/exprparser`, `pkg/workflowpattern`, `pkg/schema`, `pkg/common`) for workflow/action YAML parsing, trigger pattern matching, matrix expansion, and `${{ }}` expression evaluation.
 - [`github.com/dexnore/lumet`](https://github.com/dexnore/lumet) (`builder`, `frontend`, `gateway`, `solver`) for BuildKit frontend wiring (matching the `lumet-starlark` architecture).
-- [`github.com/moby/buildkit`](https://github.com/moby/buildkit) (`client/llb`, `client/llb/sourceresolver`, `frontend/gateway/grpcclient`, `frontend/subrequests`, `exporter/containerimage/exptypes`) for LLB graph construction, OCI image config resolution, subrequests, and gateway execution.
+- [`github.com/moby/buildkit`](https://github.com/moby/buildkit) (`client/llb`, `client/llb/sourceresolver`, `frontend/gateway/client`, `frontend/gateway/grpcclient`, `frontend/dockerfile/parser`, `frontend/subrequests/{lint,outline,targets}`, `exporter/containerimage/exptypes`, `solver/pb`) for LLB graph construction, OCI image config resolution, subrequests, and gateway execution.
 
 ## Supported GitHub Actions Syntax
 
+- `name`, `run-name`, `permissions`, `concurrency` (workflow & job levels)
 - `on` triggers (`push`, `pull_request`, `workflow_dispatch` inputs + defaults, `workflow_call` inputs + defaults)
 - `jobs.<id>.needs` topological DAG ordering with conflict-free readonly mount barriers (works across different base images like `alpine` + `busybox` + `ubuntu`)
-- `jobs.<id>.runs-on` (string, list, or `{ group, labels }`) and `jobs.<id>.container` (`image`, `env`)
+- `jobs.<id>.environment` (string or `{ name, url }` → `GITHUB_ENVIRONMENT`, `GITHUB_ENVIRONMENT_URL`)
+- `jobs.<id>.runs-on` (string, list, or `{ group, labels }`) and `jobs.<id>.container` (`image`, `env`, `options`, `volumes`)
 - `jobs.<id>.strategy.matrix` (cartesian product, `include`, `exclude`, `${{ matrix.* }}` interpolation; graceful fallback for dynamic `${{ fromJSON(...) }}` axes)
+- `jobs.<id>.outputs` & `${{ needs.<job>.outputs.<key> }}`
+- `steps[].id`, `${{ steps.<id>.outputs.<key> }}`, and `${{ steps.<id>.outcome }}`
 - `defaults.run.shell` / `steps[].shell` (`sh`, `bash`, `python`/`python3`, custom `{0}` templates) and `working-directory`
 - `env` precedence (workflow → job → step → `--build-arg ENV_*`) plus `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY` persistence across steps
 - `if` conditionals at job and step levels via `act/pkg/exprparser` (`success()`, `failure()`, `always()`, `cancelled()`)
-- `continue-on-error` (`RawContinueOnError`)
+- `continue-on-error` (`RawContinueOnError`) and `timeout-minutes`
 - `secrets` via BuildKit `--secret id=NAME` (both explicit and auto-detected `${{ secrets.NAME }}`, using `llb.SecretID` + `llb.SecretAsEnvName` + `llb.SecretOptional`)
+- SSH agent forwarding (`--build-arg DRAXEL_SSH=default` → `llb.AddSSHSocket`) and network modes (`--build-arg DRAXEL_NETWORK=none|host|sandbox` or `container.options: --network none`)
+- `github.*` context overrides via `--build-arg GITHUB_REPOSITORY|GITHUB_REF|GITHUB_SHA|GITHUB_ACTOR=...`
 - `actions/checkout` (BuildKit `context`, `with.path`, and `with.repository` → `llb.Git`)
-- `actions/cache` → persistent BuildKit cache mounts (`llb.AsPersistentCacheDir(..., llb.CacheMountShared)`)
+- `actions/cache`, `actions/setup-go`, `actions/setup-node`, `actions/setup-python` → persistent BuildKit cache mounts (`llb.AsPersistentCacheDir(..., llb.CacheMountShared)`)
+- `actions/upload-artifact` & `actions/download-artifact` purely inside BuildKit LLB (zero external artifact server)
 - `docker://<image>` action steps natively via `llb.Image` + workspace bind mount
 - Local composite and docker actions (`uses: ./path/to/action`) via `act/pkg/model.ReadAction`
 - Local reusable workflows (`uses: ./.github/workflows/*.yml`) with parent input interpolation, secrets forwarding, and `needs` barrier propagation
@@ -46,7 +53,11 @@ Confirm inside the VM:
 limactl shell buildkit -- nerdctl images | grep draxel
 ```
 
-(Or build via Docker directly with `docker build -t local/draxel:dev .`.)
+Or build directly with Docker:
+
+```sh
+docker build -t local/draxel:dev .
+```
 
 ## Usage
 
@@ -61,6 +72,14 @@ buildctl build \
   --local dockerfile=.
 ```
 
+### Run with `docker buildx build`
+
+```sh
+docker buildx build \
+  --build-arg BUILDKIT_SYNTAX=local/draxel:dev \
+  -f examples/ci.yml .
+```
+
 ### Run with secrets, matrix, cache, actions & reusable workflows
 
 ```sh
@@ -69,6 +88,17 @@ API_TOKEN=super-secret-value-123 buildctl build \
   --opt source=local/draxel:dev \
   --opt filename=examples/full.yml \
   --secret id=API_TOKEN,env=API_TOKEN \
+  --local context=. \
+  --local dockerfile=.
+```
+
+### Run cross-job artifacts & outputs
+
+```sh
+buildctl build \
+  --frontend=gateway.v0 \
+  --opt source=local/draxel:dev \
+  --opt filename=examples/artifacts_and_outputs.yml \
   --local context=. \
   --local dockerfile=.
 ```
@@ -85,7 +115,7 @@ buildctl build \
   --local dockerfile=.
 ```
 
-### Inspect targets & outline (BuildKit subrequests)
+### Inspect targets, outline & lint (BuildKit subrequests)
 
 ```sh
 buildctl build \
@@ -101,6 +131,14 @@ buildctl build \
   --opt source=local/draxel:dev \
   --opt filename=examples/full.yml \
   --opt requestid=frontend.outline \
+  --local context=. \
+  --local dockerfile=.
+
+buildctl build \
+  --frontend=gateway.v0 \
+  --opt source=local/draxel:dev \
+  --opt filename=examples/full.yml \
+  --opt requestid=frontend.lint \
   --local context=. \
   --local dockerfile=.
 ```
@@ -134,6 +172,6 @@ make test
 
 - `cmd/draxel/` — BuildKit frontend entrypoint (`grpcclient.RunFromEnvironment`) and `-dump-llb` CLI mode.
 - `frontend/` — `lumet`-based BuildKit gateway frontend (`BuildFunc`, `Source`, `ParseSyntax`, `ListTargets`, `Outline`, `Lint`).
-- `transpiler/` — GitHub Actions YAML → BuildKit LLB transpiler using `act/pkg/model` and `act/pkg/exprparser`.
-- `examples/` — sample workflows (`ci.yml`, `full.yml`, `reusable.yml`, and local composite action `actions/greet/action.yml`).
+- `transpiler/` — GitHub Actions YAML → BuildKit LLB transpiler using `act/pkg/model`, `act/pkg/exprparser`, and BuildKit `llb`/`sourceresolver`.
+- `examples/` — sample workflows (`ci.yml`, `full.yml`, `artifacts_and_outputs.yml`, `reusable.yml`, and local composite action `actions/greet/action.yml`).
 - `version/` — build-time version metadata.
