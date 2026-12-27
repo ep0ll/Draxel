@@ -432,10 +432,16 @@ func transpileJob(
 
 	runnerOS, runnerArch := parseRunnerPlatform(opts.Platform)
 	ghCtx := buildGitHubContext(jobID, opts)
+	if ghCtx.Workflow == "" && wf.Name != "" {
+		ghCtx.Workflow = wf.Name
+	}
 	env["CI"] = "true"
 	env["GITHUB_ACTIONS"] = "true"
 	env["GITHUB_EVENT_NAME"] = ghCtx.EventName
 	env["GITHUB_JOB"] = jobID
+	if ghCtx.Workflow != "" {
+		env["GITHUB_WORKFLOW"] = ghCtx.Workflow
+	}
 	env["RUNNER_OS"] = runnerOS
 	env["RUNNER_ARCH"] = runnerArch
 	env["RUNNER_TEMP"] = "/tmp"

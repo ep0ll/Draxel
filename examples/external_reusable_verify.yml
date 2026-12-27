@@ -1,0 +1,26 @@
+name: External Remote Reusable Workflows Verification
+
+on: [push]
+
+jobs:
+  call_remote_hello_sha:
+    uses: elouafiqAli/throwaway-reusable-hello/.github/workflows/reusable.yml@5201e53f7a752dcafd73c479d57608f8bb94e287
+    with:
+      greeting: "Hello Draxel Remote Reusable (SHA)"
+
+  call_remote_hello_branch:
+    uses: elouafiqAli/throwaway-reusable-hello/.github/workflows/reusable.yml@main
+
+  call_remote_suzuki:
+    uses: suzuki-shunsuke/hello-reusable-workflow/.github/workflows/hello.yaml@4434b1ef202735c45faa44a2994d7e7bbe2b03cc
+
+  verify_outputs:
+    runs-on: alpine-latest
+    needs: [call_remote_hello_sha, call_remote_hello_branch, call_remote_suzuki]
+    steps:
+      - name: Verify remote workflow_call outputs
+        run: |
+          echo "sha-result=[${{ needs.call_remote_hello_sha.outputs.result }}]"
+          echo "branch-result=[${{ needs.call_remote_hello_branch.outputs.result }}]"
+          test "${{ needs.call_remote_hello_sha.outputs.result }}" = "Hello Draxel Remote Reusable (SHA)"
+          test "${{ needs.call_remote_hello_branch.outputs.result }}" = "Hello from the reusable workflow!"
