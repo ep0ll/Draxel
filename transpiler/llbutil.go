@@ -19,6 +19,7 @@ import (
 )
 
 type modelOutput = model.Output
+type modelWorkflowCallOutput = model.WorkflowCallOutput
 
 func normalizeOptions(opts *Options) {
 	if opts.DefaultImage == "" {

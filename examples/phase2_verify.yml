@@ -1,0 +1,24 @@
+name: Phase 2 Verification
+
+on: [push]
+
+jobs:
+  dockerfile_act:
+    runs-on: alpine-latest
+    steps:
+      - name: Local Dockerfile action (dockerfile.v0)
+        uses: ./examples/actions/dockerfile_greet
+
+  call_reusable:
+    uses: ./examples/reusable_outputs.yml
+    secrets:
+      CALL_SECRET: ${{ secrets.CALL_SECRET }}
+
+  consume_output:
+    runs-on: alpine-latest
+    needs: [call_reusable, dockerfile_act]
+    steps:
+      - name: Read workflow_call output
+        run: |
+          echo "reusable-output=${{ needs.call_reusable.outputs.artifact_tag }}"
+          test "${{ needs.call_reusable.outputs.artifact_tag }}" = "v2.0.0-draxel"

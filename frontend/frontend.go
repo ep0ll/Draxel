@@ -21,6 +21,7 @@ import (
 	"github.com/moby/buildkit/frontend/subrequests/outline"
 	"github.com/moby/buildkit/frontend/subrequests/targets"
 	"github.com/moby/buildkit/solver/pb"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 const (
@@ -139,6 +140,95 @@ func buildWorkflow(ctx context.Context, c frontend.Client, src *Source, defRef g
 	trOpts.ReadFile = readFile
 	trOpts.MetaResolver = imr
 
+	// Cache solved git refs per build request so multiple actions/files from the
+	// same repo@ref share one BuildKit llb.Git solve.
+	gitRefs := make(map[string]struct {
+		state llb.State
+		ref   gwclient.Reference
+	})
+	trOpts.ResolveRemoteFile = func(ctx context.Context, repoURL, gitRef, filename string) ([]byte, llb.State, error) {
+		key := repoURL + "@" + gitRef
+		cached, ok := gitRefs[key]
+		if !ok {
+			gitSt := llb.Git(repoURL, gitRef, llb.WithCustomName(fmt.Sprintf("[internal] git %s", key)))
+			gitDef, err := gitSt.Marshal(ctx)
+			if err != nil {
+				return nil, llb.Scratch(), err
+			}
+			gitRes, err := c.Solve(ctx, gwclient.SolveRequest{
+				Definition: gitDef.ToPB(),
+			})
+			if err != nil {
+				return nil, llb.Scratch(), err
+			}
+			ref, err := gitRes.SingleRef()
+			if err != nil {
+				return nil, llb.Scratch(), err
+			}
+			cached = struct {
+				state llb.State
+				ref   gwclient.Reference
+			}{state: gitSt, ref: ref}
+			gitRefs[key] = cached
+		}
+		cleaned, err := cleanSnapshotPath(filename)
+		if err != nil {
+			return nil, llb.Scratch(), err
+		}
+		dt, err := cached.ref.ReadFile(ctx, gwclient.ReadRequest{
+			Filename: cleaned,
+		})
+		if err != nil {
+			return nil, llb.Scratch(), err
+		}
+		return dt, cached.state, nil
+	}
+
+	// Build local/remote Docker actions whose `runs.image` is a Dockerfile via
+	// BuildKit's built-in `dockerfile.v0` frontend (zero Docker CLI).
+	trOpts.BuildDockerfile = func(ctx context.Context, actionRepo llb.State, actionDir, dockerfile string) (llb.State, *ocispecs.Image, error) {
+		ctxState := actionRepo
+		if actionDir != "" && actionDir != "." {
+			ctxState = llb.Scratch().File(llb.Copy(actionRepo, actionDir, "/", &llb.CopyInfo{
+				CopyDirContentsOnly: true,
+			}))
+		}
+		ctxDef, err := ctxState.Marshal(ctx)
+		if err != nil {
+			return llb.Scratch(), nil, err
+		}
+		dfName := path.Base(dockerfile)
+		res, err := c.Solve(ctx, gwclient.SolveRequest{
+			Frontend: "dockerfile.v0",
+			FrontendOpt: map[string]string{
+				"filename": dfName,
+			},
+			FrontendInputs: map[string]*pb.Definition{
+				"context":    ctxDef.ToPB(),
+				"dockerfile": ctxDef.ToPB(),
+			},
+		})
+		if err != nil {
+			return llb.Scratch(), nil, err
+		}
+		ref, err := res.SingleRef()
+		if err != nil {
+			return llb.Scratch(), nil, err
+		}
+		st, err := ref.ToState()
+		if err != nil {
+			return llb.Scratch(), nil, err
+		}
+		var cfg *ocispecs.Image
+		if dt, ok := res.Metadata[exptypes.ExporterImageConfigKey]; ok && len(dt) > 0 {
+			var parsed ocispecs.Image
+			if json.Unmarshal(dt, &parsed) == nil {
+				cfg = &parsed
+			}
+		}
+		return st, cfg, nil
+	}
+
 	trRes, err := transpiler.TranspileWithResult(ctx, data, srcState, trOpts)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", src.Filename(), err)
@@ -202,7 +292,8 @@ func handleOutline(data []byte, opts map[string]string) (*outline.Outline, error
 	}
 	for _, s := range summary.Secrets {
 		out.Secrets = append(out.Secrets, outline.Secret{
-			Name: s,
+			Name:     s,
+			Required: summary.RequiredSecrets[s],
 		})
 	}
 	for _, c := range summary.CacheMounts {

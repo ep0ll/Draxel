@@ -12,10 +12,17 @@ import (
 // WorkflowMeta captures official GitHub Actions YAML fields that act's
 // pkg/model.Workflow struct does not expose directly.
 type WorkflowMeta struct {
-	RunName     string
-	Permissions map[string]string
-	Concurrency *ConcurrencySpec
-	Jobs        map[string]JobMeta
+	RunName             string
+	Permissions         map[string]string
+	Concurrency         *ConcurrencySpec
+	WorkflowCallSecrets map[string]WorkflowCallSecretSpec
+	Jobs                map[string]JobMeta
+}
+
+// WorkflowCallSecretSpec describes a secret declared under `on.workflow_call.secrets`.
+type WorkflowCallSecretSpec struct {
+	Description string `yaml:"description"`
+	Required    bool   `yaml:"required"`
 }
 
 // ConcurrencySpec represents workflow- or job-level `concurrency:`.
@@ -52,6 +59,7 @@ type ContainerOptions struct {
 func ParseWorkflowMeta(data []byte) (*WorkflowMeta, error) {
 	var root struct {
 		RunName     string    `yaml:"run-name"`
+		On          yaml.Node `yaml:"on"`
 		Permissions yaml.Node `yaml:"permissions"`
 		Concurrency yaml.Node `yaml:"concurrency"`
 		Jobs        map[string]struct {
@@ -66,10 +74,11 @@ func ParseWorkflowMeta(data []byte) (*WorkflowMeta, error) {
 	}
 
 	meta := &WorkflowMeta{
-		RunName:     root.RunName,
-		Permissions: decodePermissions(root.Permissions),
-		Concurrency: decodeConcurrency(root.Concurrency),
-		Jobs:        make(map[string]JobMeta, len(root.Jobs)),
+		RunName:             root.RunName,
+		Permissions:         decodePermissions(root.Permissions),
+		Concurrency:         decodeConcurrency(root.Concurrency),
+		WorkflowCallSecrets: decodeWorkflowCallSecrets(root.On),
+		Jobs:                make(map[string]JobMeta, len(root.Jobs)),
 	}
 	for id, j := range root.Jobs {
 		meta.Jobs[id] = JobMeta{
@@ -116,6 +125,27 @@ func decodeConcurrency(n yaml.Node) *ConcurrencySpec {
 		}
 	}
 	return nil
+}
+
+func decodeWorkflowCallSecrets(onNode yaml.Node) map[string]WorkflowCallSecretSpec {
+	if onNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	var onMap map[string]yaml.Node
+	if err := onNode.Decode(&onMap); err != nil {
+		return nil
+	}
+	wcNode, ok := onMap["workflow_call"]
+	if !ok || wcNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	var wc struct {
+		Secrets map[string]WorkflowCallSecretSpec `yaml:"secrets"`
+	}
+	if err := wcNode.Decode(&wc); err != nil {
+		return nil
+	}
+	return wc.Secrets
 }
 
 func decodeEnvironment(n yaml.Node) *EnvironmentSpec {

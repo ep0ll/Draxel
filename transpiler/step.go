@@ -1,7 +1,6 @@
 package transpiler
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"path"
@@ -10,6 +9,7 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func transpileStep(
@@ -66,8 +66,6 @@ func transpileStep(
 		extractSecretBinding(k, v)
 	}
 
-	// Phase 1 Bug 4 fix: track step env values that contain runtime refs
-	// (`steps.*` / `needs.*`) so they are exported dynamically in the shell.
 	var dynamicEnvExports []string
 	for k, v := range stepEnv {
 		if extractSecretBinding(k, v) {
@@ -82,7 +80,6 @@ func transpileStep(
 		}
 	}
 
-	// Rewrite runtime refs inside `with:` values as well (Phase 1 Bug 4 fix).
 	resolvedWith := make(map[string]string, len(step.With))
 	for k, v := range step.With {
 		resolvedWith[k] = rewriteRuntimeRefsForShell(interpolateString(interp, v))
@@ -188,7 +185,6 @@ func transpileStep(
 
 		var runArgs []string
 		if hasTimeout {
-			// Phase 1 Bug 2 fix: preserve the configured shell when applying timeout.
 			runArgs = buildTimeoutArgs(shell, wrapWithGitHubEnv(cmd), timeoutMins)
 		} else {
 			if step.ID != "" {
@@ -202,8 +198,6 @@ func transpileStep(
 			runArgs = shellArgs(shell, wrapWithGitHubEnv(cmd))
 		}
 
-		// When timeout is set AND we also need outcome/continue-on-error/runtime-if,
-		// wrap the inner shell invocation cleanly so the configured shell is never lost.
 		if hasTimeout && (step.ID != "" || continueOnErr || runtimeIfGuard != "") {
 			inner := buildShellCmdString(shell, cmd)
 			timeoutCmd := fmt.Sprintf("if command -v timeout >/dev/null 2>&1; then timeout %dm %s; else %s; fi", timeoutMins, inner, inner)
@@ -244,12 +238,18 @@ func transpileStep(
 	// `uses: docker://<image>`
 	if strings.HasPrefix(step.Uses, "docker://") {
 		img := strings.TrimPrefix(step.Uses, "docker://")
-		return transpileDockerActionStep(jobID, stepName, img, step, resolvedWith, st, workDir, mergedEnv, secretEnvBindings, interp, activeCaches, opts), activeCaches, nil
+		actionImg := llb.Image(img, withMetaOpts(opts, fmt.Sprintf("[%s] pull %s", jobID, img))...)
+		return transpileDockerActionStep(ctx, jobID, stepName, img, actionImg, nil, step, resolvedWith, st, workDir, mergedEnv, secretEnvBindings, interp, activeCaches, opts), activeCaches, nil
 	}
 
-	// Local composite or docker actions (`uses: ./path/to/action`).
+	// Local composite, docker (image or Dockerfile), or JS actions (`uses: ./path`).
 	if strings.HasPrefix(step.Uses, "./") && opts.ReadFile != nil {
 		return transpileLocalActionStep(ctx, jobID, idx, stepName, step, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, mergedEnv, interp, activeCaches, opts)
+	}
+
+	// Remote actions (`uses: owner/repo[/subpath]@ref`) fetched via BuildKit llb.Git.
+	if step.Uses != "" && opts.ResolveRemoteFile != nil {
+		return transpileRemoteActionStep(ctx, jobID, idx, stepName, step, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, mergedEnv, interp, activeCaches, opts)
 	}
 
 	if step.Uses != "" {
@@ -262,7 +262,10 @@ func transpileStep(
 }
 
 func transpileDockerActionStep(
-	jobID, stepName, image string,
+	ctx context.Context,
+	jobID, stepName, imageRef string,
+	actionImg llb.State,
+	builtCfg *ocispecs.Image,
 	step *model.Step,
 	resolvedWith map[string]string,
 	workspaceState llb.State,
@@ -273,15 +276,27 @@ func transpileDockerActionStep(
 	activeCaches []CacheMountSpec,
 	opts Options,
 ) llb.State {
-	actionImg := llb.Image(image, withMetaOpts(opts, fmt.Sprintf("[%s] pull %s", jobID, image))...)
-
-	var args []string
+	var entryArgs, cmdArgs []string
 	if ep := resolvedWith["entrypoint"]; ep != "" {
-		args = append(args, ep)
+		entryArgs = []string{ep}
 	}
 	if rawArgs := resolvedWith["args"]; rawArgs != "" {
-		args = append(args, strings.Fields(rawArgs)...)
+		cmdArgs = strings.Fields(rawArgs)
 	}
+	// Phase 2: inspect built Dockerfile or OCI image Entrypoint / Cmd when omitted.
+	if len(entryArgs) == 0 {
+		cfg := builtCfg
+		if cfg == nil && imageRef != "" && opts.MetaResolver != nil {
+			cfg = resolveOCIImageConfig(ctx, opts.MetaResolver, imageRef)
+		}
+		if cfg != nil {
+			entryArgs = append(entryArgs, cfg.Config.Entrypoint...)
+			if len(cmdArgs) == 0 {
+				cmdArgs = append(cmdArgs, cfg.Config.Cmd...)
+			}
+		}
+	}
+	args := append(entryArgs, cmdArgs...)
 	if len(args) == 0 {
 		args = []string{"/bin/sh", "-c", "true"}
 	}
@@ -337,14 +352,79 @@ func transpileLocalActionStep(
 	if err != nil {
 		return st, activeCaches, fmt.Errorf("failed to read local action %q: %w", step.Uses, err)
 	}
+	return executeActionSpec(ctx, jobID, idx, stepName, step, data, actionDir, srcState, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, mergedEnv, interp, activeCaches, opts)
+}
 
-	action, err := model.ReadAction(bytes.NewReader(data))
+func transpileRemoteActionStep(
+	ctx context.Context,
+	jobID string,
+	idx int,
+	stepName string,
+	step *model.Step,
+	resolvedWith map[string]string,
+	st llb.State,
+	srcState llb.State,
+	workDir string,
+	defaultShell string,
+	defaultTimeout string,
+	jobContinueOnErr bool,
+	mergedEnv map[string]string,
+	interp exprparser.Interpreter,
+	activeCaches []CacheMountSpec,
+	opts Options,
+) (llb.State, []CacheMountSpec, error) {
+	ref, err := ParseRemoteRef(step.Uses)
 	if err != nil {
-		return st, activeCaches, fmt.Errorf("failed to parse local action %q: %w", step.Uses, err)
+		return st, activeCaches, err
+	}
+	var (
+		data       []byte
+		actionRepo llb.State
+	)
+	for _, name := range []string{"action.yml", "action.yaml"} {
+		file := name
+		if ref.Subpath != "" {
+			file = path.Join(ref.Subpath, name)
+		}
+		data, actionRepo, err = opts.ResolveRemoteFile(ctx, ref.RepoURL, ref.Ref, file)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return st, activeCaches, fmt.Errorf("failed to resolve remote action %q: %w", step.Uses, err)
+	}
+	return executeActionSpec(ctx, jobID, idx, stepName, step, data, ref.Subpath, actionRepo, resolvedWith, st, srcState, workDir, defaultShell, defaultTimeout, jobContinueOnErr, mergedEnv, interp, activeCaches, opts)
+}
+
+func executeActionSpec(
+	ctx context.Context,
+	jobID string,
+	idx int,
+	stepName string,
+	step *model.Step,
+	actionYAML []byte,
+	actionDir string,
+	actionRepoState llb.State,
+	resolvedWith map[string]string,
+	st llb.State,
+	srcState llb.State,
+	workDir string,
+	defaultShell string,
+	defaultTimeout string,
+	jobContinueOnErr bool,
+	mergedEnv map[string]string,
+	interp exprparser.Interpreter,
+	activeCaches []CacheMountSpec,
+	opts Options,
+) (llb.State, []CacheMountSpec, error) {
+	spec, err := ParseActionMetadata(actionYAML)
+	if err != nil {
+		return st, activeCaches, fmt.Errorf("failed to parse action %q: %w", step.Uses, err)
 	}
 
-	inputs := make(map[string]any, len(action.Inputs)+len(resolvedWith))
-	for k, def := range action.Inputs {
+	inputs := make(map[string]any, len(spec.Inputs)+len(resolvedWith))
+	for k, def := range spec.Inputs {
 		if def.Default != "" {
 			inputs[k] = def.Default
 		}
@@ -353,9 +433,9 @@ func transpileLocalActionStep(
 		inputs[k] = v
 	}
 
-	switch action.Runs.Using {
-	case model.ActionRunsUsingComposite:
-		compEnv := mergeMaps(mergedEnv, action.Runs.Env)
+	switch {
+	case spec.Using == model.ActionRunsUsingComposite:
+		compEnv := mergeMaps(mergedEnv, spec.Env)
 		for k, v := range inputs {
 			compEnv["INPUT_"+strings.ToUpper(strings.ReplaceAll(k, "-", "_"))] = fmt.Sprint(v)
 		}
@@ -366,8 +446,8 @@ func transpileLocalActionStep(
 			Vars:   opts.Vars,
 		}, exprparser.Config{WorkingDir: workDir, Context: "step"})
 
-		for j := range action.Runs.Steps {
-			sub := action.Runs.Steps[j]
+		for j := range spec.Steps {
+			sub := spec.Steps[j]
 			if sub.Name == "" {
 				sub.Name = fmt.Sprintf("%s (%d)", stepName, j+1)
 			}
@@ -376,39 +456,114 @@ func transpileLocalActionStep(
 				return st, activeCaches, err
 			}
 		}
-
-		if step.ID != "" && len(action.Outputs) > 0 {
-			st = emitCompositeOutputs(jobID, step.ID, action.Outputs, st, workDir)
+		if step.ID != "" && len(spec.Outputs) > 0 {
+			st = emitCompositeOutputs(jobID, step.ID, spec.Outputs, st, workDir)
 		}
 		return st, activeCaches, nil
 
-	case model.ActionRunsUsingDocker:
-		if strings.HasPrefix(action.Runs.Image, "docker://") {
-			img := strings.TrimPrefix(action.Runs.Image, "docker://")
-			runDockerPhase := func(phaseName, entrypoint string, args []string) {
-				phaseWith := mergeMaps(resolvedWith)
-				if entrypoint != "" {
-					phaseWith["entrypoint"] = entrypoint
-				}
-				if len(args) > 0 {
-					phaseWith["args"] = strings.Join(args, " ")
-				}
-				st = transpileDockerActionStep(jobID, phaseName, img, step, phaseWith, st, workDir, mergedEnv, nil, interp, activeCaches, opts)
+	case spec.Using == model.ActionRunsUsingDocker:
+		var (
+			actionImg llb.State
+			builtCfg  *ocispecs.Image
+			imageRef  string
+		)
+		if strings.HasPrefix(spec.Image, "docker://") {
+			imageRef = strings.TrimPrefix(spec.Image, "docker://")
+			actionImg = llb.Image(imageRef, withMetaOpts(opts, fmt.Sprintf("[%s] pull %s", jobID, imageRef))...)
+		} else if isDockerfileImage(spec.Image) && opts.BuildDockerfile != nil {
+			actionImg, builtCfg, err = opts.BuildDockerfile(ctx, actionRepoState, actionDir, spec.Image)
+			if err != nil {
+				return st, activeCaches, fmt.Errorf("failed to build Dockerfile action %q: %w", step.Uses, err)
 			}
-			if action.Runs.PreEntrypoint != "" {
-				runDockerPhase(stepName+" (pre)", action.Runs.PreEntrypoint, nil)
-			}
-			runDockerPhase(stepName, action.Runs.Entrypoint, action.Runs.Args)
-			if action.Runs.PostEntrypoint != "" {
-				runDockerPhase(stepName+" (post)", action.Runs.PostEntrypoint, nil)
-			}
+		} else {
+			st = st.Run(
+				llb.Args([]string{"/bin/sh", "-c", fmt.Sprintf("echo 'draxel: docker action %s image %q unsupported'", strings.ReplaceAll(step.Uses, "'", ""), spec.Image)}),
+				llb.WithCustomName(fmt.Sprintf("[%s] uses %s", jobID, step.Uses)),
+			).Root()
 			return st, activeCaches, nil
 		}
+
+		runDockerPhase := func(phaseName, entrypoint string, args []string) {
+			phaseWith := mergeMaps(resolvedWith)
+			if entrypoint != "" {
+				phaseWith["entrypoint"] = entrypoint
+			}
+			if len(args) > 0 {
+				phaseWith["args"] = strings.Join(args, " ")
+			}
+			st = transpileDockerActionStep(ctx, jobID, phaseName, imageRef, actionImg, builtCfg, step, phaseWith, st, workDir, mergedEnv, nil, interp, activeCaches, opts)
+		}
+		if spec.PreEntry != "" {
+			runDockerPhase(stepName+" (pre)", spec.PreEntry, nil)
+		}
+		runDockerPhase(stepName, spec.Entrypoint, spec.Args)
+		if spec.PostEntry != "" {
+			runDockerPhase(stepName+" (post)", spec.PostEntry, nil)
+		}
+		return st, activeCaches, nil
+
+	case isNodeUsing(spec.Using):
+		return transpileNodeActionStep(jobID, stepName, spec, actionDir, actionRepoState, inputs, st, workDir, mergedEnv, interp, activeCaches, opts), activeCaches, nil
 	}
 
 	st = st.Run(
-		llb.Args([]string{"/bin/sh", "-c", fmt.Sprintf("echo 'draxel: local action %s (%s) not yet natively transpiled'", strings.ReplaceAll(step.Uses, "'", ""), action.Runs.Using)}),
+		llb.Args([]string{"/bin/sh", "-c", fmt.Sprintf("echo 'draxel: action %s (%s) not yet natively transpiled'", strings.ReplaceAll(step.Uses, "'", ""), spec.Using)}),
 		llb.WithCustomName(fmt.Sprintf("[%s] uses %s", jobID, step.Uses)),
 	).Root()
 	return st, activeCaches, nil
+}
+
+func transpileNodeActionStep(
+	jobID, stepName string,
+	spec *ActionSpec,
+	actionDir string,
+	actionRepoState llb.State,
+	inputs map[string]any,
+	workspaceState llb.State,
+	workDir string,
+	mergedEnv map[string]string,
+	interp exprparser.Interpreter,
+	activeCaches []CacheMountSpec,
+	opts Options,
+) llb.State {
+	nodeImgRef := nodeImageForUsing(spec.Using)
+	nodeImg := llb.Image(nodeImgRef, withMetaOpts(opts, fmt.Sprintf("[%s] pull %s", jobID, nodeImgRef))...)
+
+	actionEnv := mergeMaps(mergedEnv, spec.Env)
+	for k, v := range inputs {
+		actionEnv["INPUT_"+strings.ToUpper(strings.ReplaceAll(k, "-", "_"))] = fmt.Sprint(v)
+	}
+	actionEnv["GITHUB_WORKSPACE"] = workDir
+	actionEnv["GITHUB_ENV"] = "/tmp/github_env"
+	actionEnv["GITHUB_PATH"] = "/tmp/github_path"
+	actionEnv["GITHUB_OUTPUT"] = "/tmp/github_output"
+	actionEnv["GITHUB_STATE"] = "/tmp/github_state"
+	actionEnv["GITHUB_STEP_SUMMARY"] = "/tmp/github_step_summary"
+
+	st := workspaceState
+	runPhase := func(phase, script, cond string) {
+		if script == "" {
+			return
+		}
+		if cond != "" && !evalBool(interp, cond) {
+			return
+		}
+		scriptPath := path.Join("/.draxel/action", actionDir, script)
+		runOpts := []llb.RunOption{
+			llb.Args([]string{"node", scriptPath}),
+			llb.Dir(workDir),
+			llb.WithCustomName(fmt.Sprintf("[%s] %s (%s)", jobID, stepName, phase)),
+			llb.AddMount(workDir, st),
+			llb.AddMount("/.draxel/action", actionRepoState, llb.Readonly),
+		}
+		runOpts = appendSortedEnv(runOpts, actionEnv)
+		runOpts = appendCacheMounts(runOpts, activeCaches)
+		runOpts = appendSSH(runOpts, opts.SSH)
+		st = nodeImg.Run(runOpts...).GetMount(workDir)
+	}
+
+	runPhase("pre", spec.Pre, spec.PreIf)
+	runPhase("main", spec.Main, "")
+	runPhase("post", spec.Post, spec.PostIf)
+	return st
 }

@@ -77,8 +77,8 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 				return nil, fmt.Errorf("job %q: %w", jobID, jtErr)
 			}
 
-			if jt == model.JobTypeReusableWorkflowLocal {
-				res, err := transpileReusableWorkflow(ctx, wf, jobID, job, srcState, jobStates, opts)
+			if jt == model.JobTypeReusableWorkflowLocal || jt == model.JobTypeReusableWorkflowRemote {
+				res, err := transpileReusableWorkflow(ctx, wf, jobID, job, jt, srcState, jobStates, opts)
 				if err != nil {
 					return nil, fmt.Errorf("job %q (reusable workflow %s): %w", jobID, job.Uses, err)
 				}
@@ -179,18 +179,47 @@ func transpileReusableWorkflow(
 	parentWF *model.Workflow,
 	jobID string,
 	job *model.Job,
+	jt model.JobType,
 	srcState llb.State,
 	depStates map[string]llb.State,
 	opts Options,
 ) (*Result, error) {
-	if opts.ReadFile == nil {
-		return nil, fmt.Errorf("reusable workflow %q requires ReadFile support", job.Uses)
+	var (
+		wfPath        string
+		data          []byte
+		childSrcState = srcState
+		err           error
+	)
+
+	if jt == model.JobTypeReusableWorkflowRemote {
+		if opts.ResolveRemoteFile == nil {
+			return nil, fmt.Errorf("remote reusable workflow %q requires ResolveRemoteFile support", job.Uses)
+		}
+		ref, parseErr := ParseRemoteRef(job.Uses)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if ref.Subpath == "" {
+			return nil, fmt.Errorf("remote reusable workflow %q is missing workflow file path", job.Uses)
+		}
+		wfPath = ref.Subpath
+		data, childSrcState, err = opts.ResolveRemoteFile(ctx, ref.RepoURL, ref.Ref, ref.Subpath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve remote reusable workflow %q: %w", job.Uses, err)
+		}
+	} else {
+		if opts.ReadFile == nil {
+			return nil, fmt.Errorf("reusable workflow %q requires ReadFile support", job.Uses)
+		}
+		wfPath = strings.TrimPrefix(path.Clean(job.Uses), "/")
+		data, err = opts.ReadFile(ctx, wfPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read reusable workflow %q: %w", wfPath, err)
+		}
 	}
-	wfPath := strings.TrimPrefix(path.Clean(job.Uses), "/")
-	data, err := opts.ReadFile(ctx, wfPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read reusable workflow %q: %w", wfPath, err)
-	}
+
+	childMeta, _ := ParseWorkflowMeta(data)
+	childWF, childParseErr := ParseWorkflowStrict(data, opts.Strict)
 
 	parentEnv := mergeMaps(parentWF.Env, opts.Env, safeJobEnv(job))
 	parentRun := &model.Run{Workflow: parentWF, JobID: jobID}
@@ -217,9 +246,16 @@ func transpileReusableWorkflow(
 	}
 	childOpts.Inputs = childInputs
 
+	// Build secret list passed to child workflow.
+	providedSecrets := make(map[string]bool)
+	for _, s := range opts.Secrets {
+		providedSecrets[s] = true
+	}
 	if !job.InheritSecrets() {
 		var childSecrets []string
+		providedSecrets = make(map[string]bool)
 		for k, v := range job.Secrets() {
+			providedSecrets[k] = true
 			if refs := extractSecretRefs(v); len(refs) > 0 {
 				childSecrets = append(childSecrets, refs...)
 			} else {
@@ -228,6 +264,15 @@ func transpileReusableWorkflow(
 		}
 		if len(childSecrets) > 0 {
 			childOpts.Secrets = childSecrets
+		}
+	}
+
+	// Validate required `on.workflow_call.secrets`.
+	if childMeta != nil {
+		for secName, spec := range childMeta.WorkflowCallSecrets {
+			if spec.Required && !providedSecrets[secName] {
+				return nil, fmt.Errorf("missing required secret %q for reusable workflow %q", secName, job.Uses)
+			}
 		}
 	}
 
@@ -244,7 +289,19 @@ func transpileReusableWorkflow(
 		childOpts.initialDeps = nil
 	}
 
-	return TranspileWithResult(ctx, data, srcState, childOpts)
+	res, err := TranspileWithResult(ctx, data, childSrcState, childOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Emit declared `on.workflow_call.outputs` into /tmp/github_output so caller
+	// jobs can read them via `${{ needs.<jobID>.outputs.<name> }}`.
+	if childParseErr == nil && childWF != nil {
+		if wc := childWF.WorkflowCallConfig(); wc != nil && len(wc.Outputs) > 0 {
+			res.State = emitWorkflowCallOutputs(jobID, wc.Outputs, res.State, opts.WorkspaceDir)
+		}
+	}
+	return res, nil
 }
 
 func getJobMatrixes(job *model.Job) ([]map[string]any, error) {

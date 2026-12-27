@@ -6,6 +6,7 @@ import (
 
 	"github.com/moby/buildkit/client/llb"
 	"github.com/nektos/act/pkg/model"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 const (
@@ -20,6 +21,15 @@ const (
 // ReadFileFunc reads a file relative to the workflow source context (e.g., for
 // local composite/docker actions and local reusable workflows).
 type ReadFileFunc func(ctx context.Context, filename string) ([]byte, error)
+
+// ResolveRemoteFileFunc fetches a remote git repository via BuildKit llb.Git,
+// reads filename inside it, and returns both the file contents and the repo LLB state.
+type ResolveRemoteFileFunc func(ctx context.Context, repoURL, ref, filename string) ([]byte, llb.State, error)
+
+// BuildDockerfileFunc compiles an action's Dockerfile into an LLB State using
+// BuildKit's native dockerfile.v0 frontend (zero Docker CLI), returning the
+// built state and optional OCI image config (for Entrypoint / Cmd).
+type BuildDockerfileFunc func(ctx context.Context, srcState llb.State, actionDir, dockerfile string) (llb.State, *ocispecs.Image, error)
 
 // CacheMountSpec describes a BuildKit persistent cache mount attached by
 // an `actions/cache` step.
@@ -71,6 +81,14 @@ type Options struct {
 
 	// ReadFile resolves local actions (./...) and local reusable workflows.
 	ReadFile ReadFileFunc
+
+	// ResolveRemoteFile resolves remote actions (owner/repo@ref) and remote
+	// reusable workflows via BuildKit llb.Git.
+	ResolveRemoteFile ResolveRemoteFileFunc
+
+	// BuildDockerfile compiles local/remote Docker actions whose `runs.image`
+	// points to a Dockerfile using BuildKit's dockerfile.v0 frontend.
+	BuildDockerfile BuildDockerfileFunc
 
 	// MetaResolver resolves OCI image configs directly through BuildKit
 	// (via sourceresolver.NewImageMetaResolver(client)).

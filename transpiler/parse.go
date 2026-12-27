@@ -18,16 +18,17 @@ var decodeNodeMu sync.Mutex
 // WorkflowSummary contains inspected metadata for BuildKit subrequests
 // (targets, outline, lint).
 type WorkflowSummary struct {
-	Name        string
-	RunName     string
-	Events      []string
-	Concurrency *ConcurrencySpec
-	Permissions map[string]string
-	Jobs        []JobSummary
-	Secrets     []string
-	Inputs      map[string]string
-	CacheMounts []CacheMountSpec
-	Warnings    []string
+	Name            string
+	RunName         string
+	Events          []string
+	Concurrency     *ConcurrencySpec
+	Permissions     map[string]string
+	Jobs            []JobSummary
+	Secrets         []string
+	RequiredSecrets map[string]bool
+	Inputs          map[string]string
+	CacheMounts     []CacheMountSpec
+	Warnings        []string
 }
 
 // JobSummary summarizes a single job in a workflow.
@@ -113,6 +114,15 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 	}
 
 	secretSet := make(map[string]bool)
+	reqSecrets := make(map[string]bool)
+	if meta != nil {
+		for k, spec := range meta.WorkflowCallSecrets {
+			secretSet[k] = true
+			if spec.Required {
+				reqSecrets[k] = true
+			}
+		}
+	}
 	for _, id := range sortedJobIDs(wf) {
 		job := wf.GetJob(id)
 		if job == nil {
@@ -190,5 +200,8 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 		summary.Secrets = append(summary.Secrets, s)
 	}
 	sort.Strings(summary.Secrets)
+	if len(reqSecrets) > 0 {
+		summary.RequiredSecrets = reqSecrets
+	}
 	return summary, nil
 }

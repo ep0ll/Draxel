@@ -1,0 +1,7 @@
+name: Dockerfile Greet
+description: Local Dockerfile action built via BuildKit dockerfile.v0
+runs:
+  using: docker
+  image: Dockerfile
+  args:
+    - hello-from-dockerfile

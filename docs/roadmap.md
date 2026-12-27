@@ -20,13 +20,13 @@ Design decisions locked in for full GitHub Actions YAML support on pure BuildKit
 - [x] `GITHUB_STATE` persistence across steps
 
 ## Phase 2 — Full Action & Reusable Workflow Resolution (Pure BuildKit)
-- [ ] Remote actions (`owner/repo@ref` and subpaths) via BuildKit `llb.Git` + gateway `ReadFile`
-- [ ] Remote reusable workflows (`owner/repo/.github/workflows/*.yml@ref`) via BuildKit `llb.Git`
-- [ ] `workflow_call.outputs` mapped back to caller `needs.<job>.outputs.*`
-- [ ] `workflow_call.secrets` (`required: true`) validation & `frontend.outline` listing
-- [ ] Local Docker `image: Dockerfile` actions via BuildKit `dockerfile2llb`
-- [ ] Docker action OCI `Entrypoint`/`Cmd` inspection via `sourceresolver.NewImageMetaResolver`
-- [ ] JavaScript actions (`node16`, `node20`, `node24`) with `pre`/`main`/`post` + `pre-if`/`post-if`
+- [x] Remote actions (`owner/repo@ref` and subpaths) via BuildKit `llb.Git` + gateway `ReadFile`
+- [x] Remote reusable workflows (`owner/repo/.github/workflows/*.yml@ref`) via BuildKit `llb.Git`
+- [x] `workflow_call.outputs` mapped back to caller `needs.<job>.outputs.*`
+- [x] `workflow_call.secrets` (`required: true`) validation & `frontend.outline` listing
+- [x] Local Docker `image: Dockerfile` actions via BuildKit `dockerfile.v0` frontend
+- [x] Docker action OCI `Entrypoint`/`Cmd` inspection via `sourceresolver.NewImageMetaResolver` and `exptypes.ExporterImageConfigKey`
+- [x] JavaScript actions (`node12`, `node16`, `node20`, `node24`) with `pre`/`main`/`post` + `pre-if`/`post-if`
 
 ## Phase 3 — Toolchain Setup, Contexts & BuildKit Ergonomics
 - [ ] Opt-in OCI toolchain copy for `actions/setup-{go,node,python}` (`DRAXEL_SETUP_TOOLCHAINS=true`)

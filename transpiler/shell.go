@@ -17,6 +17,7 @@ var (
 	stepOutcomePattern    = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outcome\s*\}\}`)
 	stepConclusionPattern = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.conclusion\s*\}\}`)
 	needsOutputPattern    = regexp.MustCompile(`\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
+	jobsOutputPattern     = regexp.MustCompile(`\$\{\{\s*jobs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
 	exprRefPattern        = regexp.MustCompile(`\$\{\{\s*(.*?)\s*\}\}`)
 )
 
@@ -170,6 +171,29 @@ func emitJobOutputs(jobID string, outputs map[string]string, st llb.State, workD
 		llb.Args([]string{"/bin/sh", "-e", "-c", b.String()}),
 		llb.Dir(workDir),
 		llb.WithCustomName(fmt.Sprintf("[%s] export job outputs", jobID)),
+	).Root()
+}
+
+func emitWorkflowCallOutputs(jobID string, outputs map[string]modelWorkflowCallOutput, st llb.State, workDir string) llb.State {
+	var keys []string
+	for k := range outputs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(githubEnvHelpers)
+	for _, k := range keys {
+		val := jobsOutputPattern.ReplaceAllStringFunc(outputs[k].Value, func(m string) string {
+			sub := jobsOutputPattern.FindStringSubmatch(m)
+			seg := sanitizePathSegment(sub[1])
+			return fmt.Sprintf("$(if [ -f /draxel-out/%s/github_output ]; then __draxel_kv /draxel-out/%s/github_output %s; else __draxel_kv /tmp/github_output %s; fi)", seg, seg, sub[2], sub[2])
+		})
+		fmt.Fprintf(&b, "printf '%%s=%%s\\n' %q \"%s\" >> /tmp/github_output\n", k, val)
+	}
+	return st.Run(
+		llb.Args([]string{"/bin/sh", "-e", "-c", b.String()}),
+		llb.Dir(workDir),
+		llb.WithCustomName(fmt.Sprintf("[%s] export workflow_call outputs", jobID)),
 	).Root()
 }
 

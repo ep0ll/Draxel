@@ -8,6 +8,7 @@ import (
 
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/solver/pb"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func unmarshalOps(t *testing.T, st llb.State) []*pb.Op {
@@ -986,5 +987,215 @@ jobs:
 	}
 	if !sawCtx || !sawCOE || !sawRunnerArchEnv {
 		t.Fatalf("expected runner.arch/strategy context and job continue-on-error: ctx=%v coe=%v archEnv=%v", sawCtx, sawCOE, sawRunnerArchEnv)
+	}
+}
+
+func TestParseRemoteRef(t *testing.T) {
+	cases := []struct {
+		in      string
+		wantURL string
+		wantSub string
+		wantRef string
+		wantErr bool
+	}{
+		{"actions/checkout@v4", "https://github.com/actions/checkout.git", "", "v4", false},
+		{"org/repo/sub/action@main", "https://github.com/org/repo.git", "sub/action", "main", false},
+		{"org/repo/.github/workflows/ci.yml@v1.2.3", "https://github.com/org/repo.git", ".github/workflows/ci.yml", "v1.2.3", false},
+		{"./local/action", "", "", "", true},
+		{"docker://busybox:latest", "", "", "", true},
+		{"actions/checkout", "", "", "", true},
+	}
+	for _, tc := range cases {
+		got, err := ParseRemoteRef(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ParseRemoteRef(%q) expected error", tc.in)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseRemoteRef(%q) unexpected error: %v", tc.in, err)
+		}
+		if got.RepoURL != tc.wantURL || got.Subpath != tc.wantSub || got.Ref != tc.wantRef {
+			t.Errorf("ParseRemoteRef(%q) = %+v, want url=%s sub=%s ref=%s", tc.in, got, tc.wantURL, tc.wantSub, tc.wantRef)
+		}
+	}
+}
+
+func TestRemoteActionNode24PreMainPostAndDockerfileAction(t *testing.T) {
+	remoteFiles := map[string][]byte{
+		"https://github.com/acme/jsact.git@v1:action.yml": []byte(`
+name: JSAct
+description: node24 action with pre/main/post
+inputs:
+  msg:
+    default: hi
+runs:
+  using: node24
+  pre: pre.js
+  main: index.js
+  post: post.js
+`),
+	}
+	localFiles := map[string][]byte{
+		".github/actions/df/action.yml": []byte(`
+name: DFAct
+description: dockerfile action
+runs:
+  using: docker
+  image: Dockerfile
+  args: ["--flag"]
+`),
+	}
+	var builtDockerfile string
+	opts := Options{
+		ReadFile: func(_ context.Context, name string) ([]byte, error) {
+			return localFiles[name], nil
+		},
+		ResolveRemoteFile: func(_ context.Context, repoURL, ref, filename string) ([]byte, llb.State, error) {
+			key := repoURL + "@" + ref + ":" + filename
+			dt, ok := remoteFiles[key]
+			if !ok {
+				t.Fatalf("unexpected remote fetch: %s", key)
+			}
+			return dt, llb.Git(repoURL, ref), nil
+		},
+		BuildDockerfile: func(_ context.Context, _ llb.State, actionDir, dockerfile string) (llb.State, *ocispecs.Image, error) {
+			builtDockerfile = actionDir + ":" + dockerfile
+			return llb.Image("busybox:latest"), &ocispecs.Image{
+				Config: ocispecs.ImageConfig{Entrypoint: []string{"/bin/echo"}},
+			}, nil
+		},
+	}
+
+	const wf = `
+name: Phase2Actions
+on: [push]
+jobs:
+  run:
+    runs-on: alpine-latest
+    steps:
+      - name: Remote JS action
+        uses: acme/jsact@v1
+        with:
+          msg: hello-node24
+      - name: Local Dockerfile action
+        uses: ./.github/actions/df
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), opts)
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	if builtDockerfile != ".github/actions/df:Dockerfile" {
+		t.Errorf("expected BuildDockerfile call for .github/actions/df:Dockerfile, got %q", builtDockerfile)
+	}
+	ops := unmarshalOps(t, st)
+	var sawNode24, sawPre, sawMain, sawPost, sawInput, sawDFArg bool
+	for _, op := range ops {
+		if src := op.GetSource(); src != nil && strings.Contains(src.Identifier, "node:24-alpine") {
+			sawNode24 = true
+		}
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, "node /.draxel/action/pre.js") {
+				sawPre = true
+			}
+			if strings.Contains(joined, "node /.draxel/action/index.js") {
+				sawMain = true
+			}
+			if strings.Contains(joined, "node /.draxel/action/post.js") {
+				sawPost = true
+			}
+			if strings.Contains(joined, "--flag") {
+				sawDFArg = true
+			}
+			for _, e := range exec.Meta.Env {
+				if e == "INPUT_MSG=hello-node24" {
+					sawInput = true
+				}
+			}
+		}
+	}
+	for k, ok := range map[string]bool{
+		"node24": sawNode24,
+		"pre":    sawPre,
+		"main":   sawMain,
+		"post":   sawPost,
+		"input":  sawInput,
+		"dfArg":  sawDFArg,
+	} {
+		if !ok {
+			t.Errorf("expected %s in LLB graph", k)
+		}
+	}
+}
+
+func TestRemoteReusableWorkflowOutputsAndRequiredSecrets(t *testing.T) {
+	remoteWF := []byte(`
+name: RemoteSub
+on:
+  workflow_call:
+    outputs:
+      built_ver:
+        value: ${{ jobs.compile.outputs.ver }}
+    secrets:
+      DEPLOY_TOKEN:
+        required: true
+jobs:
+  compile:
+    runs-on: alpine-latest
+    outputs:
+      ver: ${{ steps.s.outputs.ver }}
+    steps:
+      - id: s
+        run: echo "ver=9.9.9" >> "$GITHUB_OUTPUT"
+`)
+	opts := Options{
+		ResolveRemoteFile: func(_ context.Context, repoURL, ref, filename string) ([]byte, llb.State, error) {
+			return remoteWF, llb.Git(repoURL, ref), nil
+		},
+	}
+
+	const wfMissingSecret = `
+name: CallerMissing
+on: [push]
+jobs:
+  call:
+    uses: acme/shared/.github/workflows/sub.yml@v2
+`
+	if _, err := Transpile(context.Background(), []byte(wfMissingSecret), llb.Local("context"), opts); err == nil {
+		t.Fatalf("expected error when required workflow_call secret is missing")
+	}
+
+	const wfWithSecret = `
+name: CallerOK
+on: [push]
+jobs:
+  call:
+    uses: acme/shared/.github/workflows/sub.yml@v2
+    secrets:
+      DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+  after:
+    runs-on: alpine-latest
+    needs: [call]
+    steps:
+      - run: echo "${{ needs.call.outputs.built_ver }}"
+`
+	st, err := Transpile(context.Background(), []byte(wfWithSecret), llb.Local("context"), opts)
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawWCOOut bool
+	for _, op := range ops {
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, "/draxel-out/compile/github_output") && strings.Contains(joined, "built_ver") {
+				sawWCOOut = true
+			}
+		}
+	}
+	if !sawWCOOut {
+		t.Errorf("expected workflow_call.outputs emission for built_ver")
 	}
 }

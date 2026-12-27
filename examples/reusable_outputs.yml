@@ -1,0 +1,21 @@
+name: Reusable Outputs
+on:
+  workflow_call:
+    outputs:
+      artifact_tag:
+        value: ${{ jobs.build_tag.outputs.tag }}
+    secrets:
+      CALL_SECRET:
+        required: true
+jobs:
+  build_tag:
+    runs-on: alpine-latest
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - id: t
+        run: echo "tag=v2.0.0-draxel" >> "$GITHUB_OUTPUT"
+      - name: Verify required secret passed
+        env:
+          S: ${{ secrets.CALL_SECRET }}
+        run: test -n "$S" && echo "reusable-secret-ok"
