@@ -1097,13 +1097,13 @@ jobs:
 		}
 		if exec := op.GetExec(); exec != nil {
 			joined := strings.Join(exec.Meta.Args, " ")
-			if strings.Contains(joined, "node /.draxel/action/pre.js") {
+			if strings.Contains(joined, "/.draxel/action/pre.js") && strings.Contains(joined, "node -e") {
 				sawPre = true
 			}
-			if strings.Contains(joined, "node /.draxel/action/index.js") {
+			if strings.Contains(joined, "/.draxel/action/index.js") && strings.Contains(joined, "node -e") {
 				sawMain = true
 			}
-			if strings.Contains(joined, "node /.draxel/action/post.js") {
+			if strings.Contains(joined, "/.draxel/action/post.js") && strings.Contains(joined, "node -e") {
 				sawPost = true
 			}
 			if strings.Contains(joined, "--flag") {

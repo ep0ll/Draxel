@@ -1,0 +1,88 @@
+name: External Actions Verification (Tags, SHAs, Composite, Third-Party)
+
+on: [push]
+
+jobs:
+  ext_js_tag:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: greet_js_tag
+        name: External JS action by tag (node12)
+        uses: actions/hello-world-javascript-action@v1.1
+        with:
+          who-to-greet: "Draxel JS Tag"
+      - name: Verify JS tag output
+        run: |
+          echo "js-tag-time=[${{ steps.greet_js_tag.outputs.time }}]"
+          test -n "${{ steps.greet_js_tag.outputs.time }}"
+
+  ext_js_sha:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: greet_js_sha
+        name: External JS action by SHA (node24)
+        uses: actions/hello-world-javascript-action@79ac0da13ee392da3fdd151813d5ce4658cb7e27
+        with:
+          who-to-greet: "Draxel JS SHA"
+      - name: Verify JS SHA output
+        run: |
+          echo "js-sha-time=[${{ steps.greet_js_sha.outputs.time }}]"
+          test -n "${{ steps.greet_js_sha.outputs.time }}"
+
+  ext_docker_tag:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: greet_docker_tag
+        name: External Docker/Dockerfile action by tag
+        uses: actions/hello-world-docker-action@v2
+        with:
+          who-to-greet: "Draxel Docker Tag"
+      - name: Verify Docker tag output
+        run: |
+          echo "docker-tag-time=[${{ steps.greet_docker_tag.outputs.time }}]"
+          test -n "${{ steps.greet_docker_tag.outputs.time }}"
+
+  ext_docker_sha:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: greet_docker_sha
+        name: External Docker/Dockerfile action by SHA
+        uses: actions/hello-world-docker-action@8bcd8e1af3c095561f1043123848fc8b2db0f189
+        with:
+          who-to-greet: "Draxel Docker SHA"
+      - name: Verify Docker SHA output
+        run: |
+          echo "docker-sha-time=[${{ steps.greet_docker_sha.outputs.time }}]"
+          test -n "${{ steps.greet_docker_sha.outputs.time }}"
+
+  ext_composite_sha:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: comp_greet
+        name: External composite action by SHA
+        uses: Sudh33r/hello-world-composite-action@425ae31c154040fe1346d476090ffd5eec486b8c
+        with:
+          who-to-greet: "Draxel Composite"
+      - name: Verify composite output
+        run: |
+          echo "comp-random=[${{ steps.comp_greet.outputs.random-number }}]"
+          test -n "${{ steps.comp_greet.outputs.random-number }}"
+
+  ext_third_party_tag:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: glob
+        name: Third-party node20 action by tag (tj-actions/glob)
+        uses: tj-actions/glob@v22
+        with:
+          files: "examples/*.yml"
+      - name: Verify third-party glob output
+        run: |
+          echo "glob-paths=[${{ steps.glob.outputs.paths }}]"
+          test -n "${{ steps.glob.outputs.paths }}"

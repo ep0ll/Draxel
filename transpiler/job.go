@@ -584,6 +584,10 @@ func transpileJob(
 	}
 
 	st = st.Dir(workDir)
+	// Ensure workspace directory and /tmp/draxel_steps exist so SourcePath mounts
+	// for Docker/JS actions always succeed even before actions/checkout runs.
+	st = st.File(llb.Mkdir(workDir, 0755, llb.WithParents(true)), llb.WithCustomName(fmt.Sprintf("[%s] mkdir %s", jobID, workDir)))
+	st = st.File(llb.Mkdir("/tmp/draxel_steps", 0755, llb.WithParents(true)), llb.WithCustomName(fmt.Sprintf("[%s] init /tmp", jobID)))
 	// Write /tmp/github_event.json once per job so steps reading $GITHUB_EVENT_PATH work.
 	if eventJSON != "" {
 		var buf bytes.Buffer
@@ -609,7 +613,7 @@ func transpileJob(
 			continue
 		}
 		var err error
-		st, activeCaches, err = transpileStep(ctx, jobID, i, step, st, srcState, depStates, env, workDir, defaultShell, defaultTimeout, jobContinueOnErr, interp, activeCaches, opts)
+		st, activeCaches, err = transpileStep(ctx, jobID, i, step, st, srcState, depStates, env, workDir, defaultShell, defaultTimeout, jobContinueOnErr, ghCtx, interp, activeCaches, nil, "", opts)
 		if err != nil {
 			return llb.Scratch(), image, err
 		}

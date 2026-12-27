@@ -54,7 +54,9 @@ e2e-lima: docker-build-local load-lima
 	echo "=== run examples/phase2_verify.yml ==="; \
 	CALL_SECRET=e2e-call-secret buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/phase2_verify.yml --secret id=CALL_SECRET,env=CALL_SECRET --local context=. --local dockerfile=. --progress=plain; \
 	echo "=== run examples/phase3_verify.yml ==="; \
-	buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/phase3_verify.yml --local context=. --local dockerfile=. --progress=plain
+	buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/phase3_verify.yml --local context=. --local dockerfile=. --progress=plain; \
+	echo "=== run examples/external_verify.yml ==="; \
+	buildctl build --frontend=gateway.v0 --opt source=$(IMAGE) --opt filename=examples/external_verify.yml --local context=. --local dockerfile=. --progress=plain
 
 clean:
 	rm -rf bin
