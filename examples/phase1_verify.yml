@@ -1,0 +1,55 @@
+name: Phase 1 Verification
+
+on: [push]
+
+jobs:
+  matrix_os:
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    strategy:
+      matrix:
+        os: [alpine-latest, busybox]
+    steps:
+      - name: Check matrix runner & contexts
+        run: |
+          echo "os=${{ matrix.os }} runner=${{ runner.os }}/${{ runner.arch }} idx=${{ strategy.job-index }}/${{ strategy.job-total }}"
+      - name: Soft fail via job continue-on-error
+        run: exit 1
+
+  heredoc_and_dynamic_if:
+    runs-on: alpine-latest
+    steps:
+      - id: producer
+        name: Write spaced & multiline GITHUB_ENV and GITHUB_OUTPUT
+        run: |
+          echo "SPACED_VAR=hello world with spaces" >> "$GITHUB_ENV"
+          {
+            echo 'MULTI_VAR<<EOF'
+            echo 'line one'
+            echo 'line two'
+            echo 'EOF'
+          } >> "$GITHUB_ENV"
+          {
+            echo 'note<<END'
+            echo 'multi-line output ok'
+            echo 'END'
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify GITHUB_ENV & GITHUB_OUTPUT parsing
+        run: |
+          echo "SPACED_VAR=[$SPACED_VAR]"
+          test "$SPACED_VAR" = "hello world with spaces"
+          echo "MULTI_VAR=[$MULTI_VAR]"
+          echo "NOTE=[${{ steps.producer.outputs.note }}]"
+      - id: soft
+        continue-on-error: true
+        run: exit 1
+      - name: Runtime if check (should run)
+        if: steps.soft.outcome == 'failure'
+        env:
+          OUTCOME_ENV: ${{ steps.soft.outcome }}
+        run: |
+          echo "dynamic-if-ran outcome=$OUTCOME_ENV"
+          test "$OUTCOME_ENV" = "failure"
+      - name: Runtime if check (should skip)
+        if: steps.soft.outcome == 'success'
+        run: exit 99

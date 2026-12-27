@@ -86,6 +86,10 @@ type Options struct {
 	// NetworkMode overrides BuildKit network mode ("none", "host", "sandbox").
 	NetworkMode string
 
+	// Platform is the target OCI platform (e.g. "linux/amd64", "linux/arm64"),
+	// used to populate `runner.arch` / `runner.os` contexts.
+	Platform string
+
 	// EnforceTriggers enables `on.<event>` trigger matching via act/pkg/workflowpattern.
 	// Also enabled automatically when Branch, Tag, ChangedFiles, or EventAction is set.
 	EnforceTriggers bool
@@ -124,6 +128,7 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 		DefaultImage:   opts["build-arg:DRAXEL_DEFAULT_IMAGE"],
 		WorkspaceDir:   opts["build-arg:DRAXEL_WORKSPACE"],
 		NetworkMode:    opts["build-arg:DRAXEL_NETWORK"],
+		Platform:       opts["platform"],
 		Branch:         opts["build-arg:DRAXEL_BRANCH"],
 		Tag:            opts["build-arg:DRAXEL_TAG"],
 		EventAction:    opts["build-arg:DRAXEL_EVENT_ACTION"],

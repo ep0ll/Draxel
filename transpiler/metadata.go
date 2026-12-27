@@ -32,9 +32,10 @@ type EnvironmentSpec struct {
 
 // JobMeta captures extended per-job GitHub Actions YAML fields.
 type JobMeta struct {
-	Permissions map[string]string
-	Concurrency *ConcurrencySpec
-	Environment *EnvironmentSpec
+	Permissions     map[string]string
+	Concurrency     *ConcurrencySpec
+	Environment     *EnvironmentSpec
+	ContinueOnError string
 }
 
 // ContainerOptions holds parsed Docker-style flags from `container.options`.
@@ -54,9 +55,10 @@ func ParseWorkflowMeta(data []byte) (*WorkflowMeta, error) {
 		Permissions yaml.Node `yaml:"permissions"`
 		Concurrency yaml.Node `yaml:"concurrency"`
 		Jobs        map[string]struct {
-			Permissions yaml.Node `yaml:"permissions"`
-			Concurrency yaml.Node `yaml:"concurrency"`
-			Environment yaml.Node `yaml:"environment"`
+			Permissions     yaml.Node `yaml:"permissions"`
+			Concurrency     yaml.Node `yaml:"concurrency"`
+			Environment     yaml.Node `yaml:"environment"`
+			ContinueOnError yaml.Node `yaml:"continue-on-error"`
 		} `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal(data, &root); err != nil {
@@ -71,9 +73,10 @@ func ParseWorkflowMeta(data []byte) (*WorkflowMeta, error) {
 	}
 	for id, j := range root.Jobs {
 		meta.Jobs[id] = JobMeta{
-			Permissions: decodePermissions(j.Permissions),
-			Concurrency: decodeConcurrency(j.Concurrency),
-			Environment: decodeEnvironment(j.Environment),
+			Permissions:     decodePermissions(j.Permissions),
+			Concurrency:     decodeConcurrency(j.Concurrency),
+			Environment:     decodeEnvironment(j.Environment),
+			ContinueOnError: strings.TrimSpace(j.ContinueOnError.Value),
 		}
 	}
 	return meta, nil

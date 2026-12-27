@@ -774,3 +774,217 @@ jobs:
 		}
 	}
 }
+
+func TestRunsOnMatrixInterpolation(t *testing.T) {
+	const wf = `
+name: RunsOnMatrix
+on: [push]
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [alpine-latest, busybox]
+    steps:
+      - run: echo "${{ matrix.os }}"
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{
+		DefaultImage: "debian:bookworm",
+	})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawAlpine, sawBusybox, sawFallback bool
+	for _, op := range ops {
+		if src := op.GetSource(); src != nil {
+			if strings.Contains(src.Identifier, "alpine:latest") {
+				sawAlpine = true
+			}
+			if strings.Contains(src.Identifier, "busybox:latest") {
+				sawBusybox = true
+			}
+			if strings.Contains(src.Identifier, "debian:bookworm") {
+				sawFallback = true
+			}
+		}
+	}
+	if !sawAlpine || !sawBusybox {
+		t.Fatalf("expected alpine and busybox from matrix runs-on, got alpine=%v busybox=%v", sawAlpine, sawBusybox)
+	}
+	if sawFallback {
+		t.Errorf("did not expect fallback default image debian:bookworm")
+	}
+}
+
+func TestTimeoutPreservesShell(t *testing.T) {
+	const wf = `
+name: TimeoutShell
+on: [push]
+jobs:
+  run:
+    runs-on: alpine-latest
+    steps:
+      - name: Bash timeout
+        shell: bash
+        timeout-minutes: 3
+        run: echo "hi"
+      - name: Python timeout
+        shell: python
+        timeout-minutes: 2
+        run: print("hi")
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawBash, sawPython bool
+	for _, op := range ops {
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, "timeout 3m '/bin/bash'") {
+				sawBash = true
+			}
+			if strings.Contains(joined, "timeout 2m 'python3'") {
+				sawPython = true
+			}
+		}
+	}
+	if !sawBash || !sawPython {
+		t.Fatalf("expected timeout to preserve shell: bash=%v python=%v", sawBash, sawPython)
+	}
+}
+
+func TestGitHubEnvAndOutputHeredocParser(t *testing.T) {
+	const wf = `
+name: EnvHeredoc
+on: [push]
+jobs:
+  env:
+    runs-on: alpine-latest
+    steps:
+      - run: echo "ok"
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawLoader, sawAwk, sawState bool
+	for _, op := range ops {
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, "__draxel_load_env /tmp/github_env") {
+				sawLoader = true
+			}
+			if strings.Contains(joined, "awk -v key=") {
+				sawAwk = true
+			}
+			for _, e := range exec.Meta.Env {
+				if e == "GITHUB_STATE=/tmp/github_state" {
+					sawState = true
+				}
+			}
+		}
+	}
+	if !sawLoader || !sawAwk || !sawState {
+		t.Fatalf("expected POSIX env loader, awk heredoc parser, and GITHUB_STATE: loader=%v awk=%v state=%v", sawLoader, sawAwk, sawState)
+	}
+}
+
+func TestRuntimeRefsInStepEnvAndWithAndDynamicIf(t *testing.T) {
+	const wf = `
+name: DynRefs
+on: [push]
+jobs:
+  first:
+    runs-on: alpine-latest
+    outputs:
+      tag: ${{ steps.gen.outputs.tag }}
+    steps:
+      - id: gen
+        run: echo "tag=v9" >> "$GITHUB_OUTPUT"
+  second:
+    runs-on: alpine-latest
+    needs: [first]
+    steps:
+      - id: check
+        continue-on-error: true
+        run: exit 1
+      - name: Dynamic env and if
+        if: steps.check.outcome == 'failure'
+        env:
+          TAG_FROM_NEED: ${{ needs.first.outputs.tag }}
+        run: echo "$TAG_FROM_NEED"
+      - name: Docker with runtime ref
+        uses: docker://busybox:latest
+        with:
+          entrypoint: /bin/echo
+          args: ${{ needs.first.outputs.tag }}
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawDynEnv, sawDynIf, sawDockerRef bool
+	for _, op := range ops {
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, `export TAG_FROM_NEED="$(__draxel_kv /.draxel/needs/first/tmp/github_output tag)"`) {
+				sawDynEnv = true
+			}
+			if strings.Contains(joined, `if [ "$(cat /tmp/draxel_steps/check/outcome 2>/dev/null || echo skipped)" = "failure" ]; then`) {
+				sawDynIf = true
+			}
+			if strings.Contains(joined, "/bin/echo $(__draxel_kv /.draxel/needs/first/tmp/github_output tag)") {
+				sawDockerRef = true
+			}
+		}
+	}
+	if !sawDynEnv || !sawDynIf || !sawDockerRef {
+		t.Fatalf("missing dynamic refs: dynEnv=%v dynIf=%v dockerRef=%v", sawDynEnv, sawDynIf, sawDockerRef)
+	}
+}
+
+func TestJobLevelContinueOnErrorAndPlatformContexts(t *testing.T) {
+	const wf = `
+name: JobCOEAndPlatform
+on: [push]
+jobs:
+  flaky:
+    runs-on: alpine-latest
+    continue-on-error: true
+    steps:
+      - run: echo "arch=${{ runner.arch }} os=${{ runner.os }} idx=${{ strategy.job-index }} total=${{ strategy.job-total }}"
+      - run: exit 1
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{
+		Platform: "linux/arm64",
+	})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawCtx, sawCOE, sawRunnerArchEnv bool
+	for _, op := range ops {
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, "arch=ARM64 os=Linux idx=0 total=1") {
+				sawCtx = true
+			}
+			if strings.Contains(joined, "(exit 1) || true") {
+				sawCOE = true
+			}
+			for _, e := range exec.Meta.Env {
+				if e == "RUNNER_ARCH=ARM64" {
+					sawRunnerArchEnv = true
+				}
+			}
+		}
+	}
+	if !sawCtx || !sawCOE || !sawRunnerArchEnv {
+		t.Fatalf("expected runner.arch/strategy context and job continue-on-error: ctx=%v coe=%v archEnv=%v", sawCtx, sawCOE, sawRunnerArchEnv)
+	}
+}
