@@ -79,6 +79,13 @@ type Options struct {
 	// GitHubContext overrides the synthesized `github.*` expression context.
 	GitHubContext *model.GithubContext
 
+	// SSH lists BuildKit SSH agent socket IDs to forward into run steps
+	// (configured via --build-arg DRAXEL_SSH=default or opt "ssh").
+	SSH []string
+
+	// NetworkMode overrides BuildKit network mode ("none", "host", "sandbox").
+	NetworkMode string
+
 	// initialDeps attaches upstream LLB states as barriers before every root job
 	// (used when invoking a reusable workflow with job-level `needs`).
 	initialDeps map[string]llb.State
@@ -105,11 +112,29 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 		TargetJob:      opts["target"],
 		DefaultImage:   opts["build-arg:DRAXEL_DEFAULT_IMAGE"],
 		WorkspaceDir:   opts["build-arg:DRAXEL_WORKSPACE"],
+		NetworkMode:    opts["build-arg:DRAXEL_NETWORK"],
 		Env:            make(map[string]string),
 		Vars:           make(map[string]string),
 		Inputs:         make(map[string]string),
 		BuildArgs:      make(map[string]string),
 		RunnerImageMap: DefaultRunnerImages(),
+	}
+	if sshRaw := opts["build-arg:DRAXEL_SSH"]; sshRaw != "" {
+		for _, id := range strings.Split(sshRaw, ",") {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				o.SSH = append(o.SSH, trimmed)
+			}
+		}
+	}
+	if opts["build-arg:GITHUB_REPOSITORY"] != "" || opts["build-arg:GITHUB_REF"] != "" || opts["build-arg:GITHUB_SHA"] != "" || opts["build-arg:GITHUB_ACTOR"] != "" {
+		o.GitHubContext = &model.GithubContext{
+			EventName:  o.Event,
+			Repository: opts["build-arg:GITHUB_REPOSITORY"],
+			Ref:        opts["build-arg:GITHUB_REF"],
+			Sha:        opts["build-arg:GITHUB_SHA"],
+			Actor:      opts["build-arg:GITHUB_ACTOR"],
+			Workspace:  o.WorkspaceDir,
+		}
 	}
 	if o.Event == "" {
 		o.Event = "push"

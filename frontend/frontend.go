@@ -215,7 +215,19 @@ func handleOutline(data []byte, opts map[string]string) (*outline.Outline, error
 
 func handleLint(src *Source, data []byte, opts map[string]string) (*lint.LintResults, error) {
 	results := &lint.LintResults{}
-	srcIdx := results.AddSource(src.Sources())
+	sm := src.Sources()
+	srcIdx := 0
+	if sm != nil {
+		if sm.Definition != nil {
+			srcIdx = results.AddSource(sm)
+		} else {
+			results.Sources = append(results.Sources, &pb.SourceInfo{
+				Filename: sm.Filename,
+				Language: sm.Language,
+				Data:     sm.Data,
+			})
+		}
+	}
 
 	trOpts := transpiler.OptionsFromBuildOpts(opts)
 	trOpts.Strict = true

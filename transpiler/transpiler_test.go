@@ -444,3 +444,129 @@ jobs:
 		t.Errorf("expected error for malformed workflow YAML")
 	}
 }
+
+func TestTranspileMetadataContainerOptsAndSetupCaches(t *testing.T) {
+	const wf = `
+name: FullSyntax
+run-name: "Deploy ${{ inputs.env }}"
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: prod
+permissions:
+  contents: read
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: alpine-latest
+    environment:
+      name: production
+      url: https://example.com
+    container:
+      image: alpine:latest
+      options: --user 1000:1000 --workdir /app -e FOO=bar --network none
+      volumes:
+        - mycache:/data/cache
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - id: build
+        name: Build with timeout
+        timeout-minutes: 5
+        continue-on-error: true
+        run: echo "ok"
+`
+	summary, err := InspectWorkflow([]byte(wf), Options{})
+	if err != nil {
+		t.Fatalf("InspectWorkflow failed: %v", err)
+	}
+	if summary.RunName != "Deploy ${{ inputs.env }}" {
+		t.Errorf("got RunName %q", summary.RunName)
+	}
+	if summary.Concurrency == nil || summary.Concurrency.Group != "deploy-prod" {
+		t.Errorf("expected concurrency group deploy-prod, got %+v", summary.Concurrency)
+	}
+	if summary.Permissions["contents"] != "read" {
+		t.Errorf("expected permissions contents=read, got %+v", summary.Permissions)
+	}
+	if len(summary.Jobs) != 1 || summary.Jobs[0].Environment != "production" {
+		t.Errorf("expected job environment production, got %+v", summary.Jobs)
+	}
+
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{
+		SSH: []string{"default"},
+	})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawUser, sawWorkDir, sawEnvFoo, sawEnvProd, sawNetNone, sawGoCache, sawNodeCache, sawVolCache, sawTimeout, sawOutcome, sawSSH bool
+	for _, op := range ops {
+		exec := op.GetExec()
+		if exec == nil {
+			continue
+		}
+		if exec.Meta.User == "1000:1000" {
+			sawUser = true
+		}
+		if exec.Meta.Cwd == "/app" {
+			sawWorkDir = true
+		}
+		if exec.Network == pb.NetMode_NONE {
+			sawNetNone = true
+		}
+		for _, e := range exec.Meta.Env {
+			if e == "FOO=bar" {
+				sawEnvFoo = true
+			}
+			if e == "GITHUB_ENVIRONMENT=production" {
+				sawEnvProd = true
+			}
+		}
+		for _, m := range exec.Mounts {
+			if m.MountType == pb.MountType_CACHE && m.Dest == "/go/pkg/mod" {
+				sawGoCache = true
+			}
+			if m.MountType == pb.MountType_CACHE && m.Dest == "/root/.npm" {
+				sawNodeCache = true
+			}
+			if m.MountType == pb.MountType_CACHE && m.Dest == "/data/cache" {
+				sawVolCache = true
+			}
+			if m.MountType == pb.MountType_SSH {
+				sawSSH = true
+			}
+		}
+		joined := strings.Join(exec.Meta.Args, " ")
+		if strings.Contains(joined, "timeout 5m") {
+			sawTimeout = true
+		}
+		if strings.Contains(joined, "/tmp/draxel_steps/build/outcome") {
+			sawOutcome = true
+		}
+	}
+	for name, ok := range map[string]bool{
+		"user":      sawUser,
+		"workdir":   sawWorkDir,
+		"FOO=bar":   sawEnvFoo,
+		"env_prod":  sawEnvProd,
+		"net_none":  sawNetNone,
+		"go_cache":  sawGoCache,
+		"npm_cache": sawNodeCache,
+		"vol_cache": sawVolCache,
+		"timeout":   sawTimeout,
+		"outcome":   sawOutcome,
+		"ssh":       sawSSH,
+	} {
+		if !ok {
+			t.Errorf("expected %s to be set in LLB exec op", name)
+		}
+	}
+}

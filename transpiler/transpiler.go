@@ -16,6 +16,7 @@ import (
 
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/client/llb/sourceresolver"
+	"github.com/moby/buildkit/solver/pb"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
@@ -32,6 +33,9 @@ var (
 // (targets, outline, lint).
 type WorkflowSummary struct {
 	Name        string
+	RunName     string
+	Concurrency *ConcurrencySpec
+	Permissions map[string]string
 	Jobs        []JobSummary
 	Secrets     []string
 	Inputs      map[string]string
@@ -46,6 +50,7 @@ type JobSummary struct {
 	Image       string
 	Needs       []string
 	Uses        string
+	Environment string
 	Description string
 }
 
@@ -94,6 +99,7 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	meta, _ := ParseWorkflowMeta(data)
 	if opts.DefaultImage == "" {
 		opts.DefaultImage = DefaultRunnerImage
 	}
@@ -104,6 +110,14 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 	summary := &WorkflowSummary{
 		Name:   wf.Name,
 		Inputs: make(map[string]string),
+	}
+	if meta != nil {
+		summary.RunName = meta.RunName
+		summary.Concurrency = meta.Concurrency
+		summary.Permissions = meta.Permissions
+		if meta.Concurrency != nil {
+			summary.Warnings = append(summary.Warnings, fmt.Sprintf("workflow concurrency group %q is metadata-only in pure BuildKit LLB", meta.Concurrency.Group))
+		}
 	}
 	if wd := wf.WorkflowDispatchConfig(); wd != nil {
 		for k, v := range wd.Inputs {
@@ -139,12 +153,20 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 		if len(needs) > 0 {
 			desc = fmt.Sprintf("%s (needs: %s)", desc, strings.Join(needs, ", "))
 		}
+		envName := ""
+		if meta != nil {
+			if jm, ok := meta.Jobs[id]; ok && jm.Environment != nil {
+				envName = jm.Environment.Name
+				desc = fmt.Sprintf("%s [env: %s]", desc, envName)
+			}
+		}
 		summary.Jobs = append(summary.Jobs, JobSummary{
 			ID:          id,
 			Name:        job.Name,
 			Image:       img,
 			Needs:       needs,
 			Uses:        job.Uses,
+			Environment: envName,
 			Description: desc,
 		})
 
@@ -207,6 +229,7 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 	if err != nil {
 		return nil, err
 	}
+	meta, _ := ParseWorkflowMeta(data)
 
 	if opts.DefaultImage == "" {
 		opts.DefaultImage = DefaultRunnerImage
@@ -299,7 +322,7 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 				if len(matrices) > 1 {
 					label = fmt.Sprintf("%s[%d]", jobID, idx+1)
 				}
-				st, img, err := transpileJob(ctx, wf, label, job, matrix, srcState, jobStates, opts)
+				st, img, err := transpileJob(ctx, wf, meta, label, job, matrix, srcState, jobStates, opts)
 				if err != nil {
 					return nil, fmt.Errorf("job %q: %w", label, err)
 				}
@@ -618,6 +641,7 @@ func applyNeedsBarrier(st llb.State, jobID string, needs []string, depStates map
 func transpileJob(
 	ctx context.Context,
 	wf *model.Workflow,
+	meta *WorkflowMeta,
 	jobID string,
 	job *model.Job,
 	matrix map[string]any,
@@ -637,6 +661,26 @@ func transpileJob(
 		env[k] = v
 	}
 
+	baseJobID := strings.Split(jobID, "[")[0]
+	if meta != nil {
+		if meta.RunName != "" {
+			env["GITHUB_RUN_NAME"] = meta.RunName
+		}
+		if jm, ok := meta.Jobs[baseJobID]; ok {
+			if jm.Environment != nil {
+				env["GITHUB_ENVIRONMENT"] = jm.Environment.Name
+				if jm.Environment.URL != "" {
+					env["GITHUB_ENVIRONMENT_URL"] = jm.Environment.URL
+				}
+			}
+			if jm.Concurrency != nil {
+				env["GITHUB_CONCURRENCY_GROUP"] = jm.Concurrency.Group
+			}
+		} else if meta.Concurrency != nil {
+			env["GITHUB_CONCURRENCY_GROUP"] = meta.Concurrency.Group
+		}
+	}
+
 	ghCtx := opts.GitHubContext
 	if ghCtx == nil {
 		ghCtx = &model.GithubContext{
@@ -644,6 +688,16 @@ func transpileJob(
 			Workspace: opts.WorkspaceDir,
 			Job:       jobID,
 		}
+	} else {
+		cp := *ghCtx
+		cp.Job = jobID
+		if cp.EventName == "" {
+			cp.EventName = opts.Event
+		}
+		if cp.Workspace == "" {
+			cp.Workspace = opts.WorkspaceDir
+		}
+		ghCtx = &cp
 	}
 
 	evalEnv := &exprparser.EvaluationEnvironment{
@@ -658,7 +712,6 @@ func transpileJob(
 			"temp": "/tmp",
 		},
 	}
-	baseJobID := strings.Split(jobID, "[")[0]
 	for _, j := range wf.Jobs {
 		if j != nil && j.Result == "" {
 			j.Result = "success"
@@ -700,11 +753,47 @@ func transpileJob(
 		defaultShell = wf.Defaults.Run.Shell
 	}
 
-	// Apply container.env if specified.
+	// Apply container.env, container.options, and container.volumes if specified.
+	var activeCaches []CacheMountSpec
+	var jobNetMode *pb.NetMode
+	if opts.NetworkMode != "" {
+		if nm, ok := parseNetMode(opts.NetworkMode); ok {
+			jobNetMode = &nm
+		}
+	}
 	if c := job.Container(); c != nil {
 		for k, v := range c.Env {
 			env[k] = interpolateString(interp, v)
 		}
+		copts := ParseContainerOptions(c.Options)
+		if copts.User != "" {
+			st = st.User(copts.User)
+		}
+		if copts.WorkDir != "" {
+			workDir = copts.WorkDir
+		}
+		for k, v := range copts.Env {
+			env[k] = interpolateString(interp, v)
+		}
+		if copts.NetworkMode != nil {
+			jobNetMode = copts.NetworkMode
+		}
+		for _, vol := range c.Volumes {
+			if name, target, ok := strings.Cut(vol, ":"); ok && target != "" {
+				if t, _, hasMode := strings.Cut(target, ":"); hasMode {
+					target = t
+				}
+				if path.IsAbs(target) {
+					activeCaches = append(activeCaches, CacheMountSpec{
+						ID:   sanitizeCacheID(jobID, name, target),
+						Path: target,
+					})
+				}
+			}
+		}
+	}
+	if jobNetMode != nil {
+		st = st.Network(*jobNetMode)
 	}
 
 	// Interpolate job-level env values now that matrix/inputs are ready.
@@ -733,13 +822,12 @@ func transpileJob(
 	if rawIf := strings.TrimSpace(job.If.Value); rawIf != "" && rawIf != "success()" {
 		if !evalBool(jobInterp, rawIf) {
 			return st.Run(
-				llb.Args([]string{"/bin/sh", "-c", fmt.Sprintf("echo 'draxel: job %s skipped (if: %s)'", jobID, strings.ReplaceAll(rawIf, "'", "")) }),
+				llb.Args([]string{"/bin/sh", "-c", fmt.Sprintf("echo 'draxel: job %s skipped (if: %s)'", jobID, strings.ReplaceAll(rawIf, "'", ""))}),
 				llb.WithCustomName(fmt.Sprintf("[%s] skipped (if: %s)", jobID, rawIf)),
 			).Root(), image, nil
 		}
 	}
 
-	var activeCaches []CacheMountSpec
 	for i, step := range job.Steps {
 		if step == nil {
 			continue
@@ -862,11 +950,24 @@ func transpileStep(
 		return st, activeCaches, nil
 	}
 
+	// Handle `actions/setup-go`, `actions/setup-node`, `actions/setup-python`
+	// by attaching persistent BuildKit cache mounts for their package caches.
+	if extraCaches := setupActionCacheMounts(jobID, step.Uses); len(extraCaches) > 0 {
+		activeCaches = append(activeCaches, extraCaches...)
+		return st, activeCaches, nil
+	}
+
 	// Handle `run:` steps.
 	if step.Run != "" {
 		cmd := rewriteSecretRefsForShell(interpolateString(interp, step.Run))
 		continueOnErr := evalContinueOnError(interp, step.RawContinueOnError)
-		if continueOnErr {
+		if mins, ok := parseTimeoutMinutes(step.TimeoutMinutes); ok {
+			escaped := strings.ReplaceAll(cmd, "'", `'\''`)
+			cmd = fmt.Sprintf("if command -v timeout >/dev/null 2>&1; then timeout %dm /bin/sh -e -c '%s'; else /bin/sh -e -c '%s'; fi", mins, escaped, escaped)
+		}
+		if step.ID != "" {
+			cmd = wrapWithStepOutcome(step.ID, cmd, continueOnErr)
+		} else if continueOnErr {
 			cmd = fmt.Sprintf("(%s) || true", cmd)
 		}
 
@@ -914,6 +1015,11 @@ func transpileStep(
 				llb.Scratch(),
 				llb.AsPersistentCacheDir(cm.ID, llb.CacheMountShared),
 			))
+		}
+
+		// Forward SSH agent sockets when configured.
+		for _, sshID := range opts.SSH {
+			runOpts = append(runOpts, llb.AddSSHSocket(llb.SSHID(sshID), llb.SSHOptional))
 		}
 
 		// Mount secrets both at /run/secrets/<id> and as env vars via SecretAsEnvName.
@@ -1139,6 +1245,57 @@ func transpileLocalActionStep(
 		llb.WithCustomName(fmt.Sprintf("[%s] uses %s", jobID, step.Uses)),
 	).Root()
 	return st, activeCaches, nil
+}
+
+func wrapWithStepOutcome(stepID, cmd string, continueOnErr bool) string {
+	seg := sanitizePathSegment(stepID)
+	if continueOnErr {
+		return fmt.Sprintf(`mkdir -p /tmp/draxel_steps/%s
+if (
+%s
+); then
+  echo success > /tmp/draxel_steps/%s/outcome
+else
+  echo failure > /tmp/draxel_steps/%s/outcome
+fi
+if [ -f /tmp/github_output ]; then cp /tmp/github_output /tmp/draxel_steps/%s/outputs; fi`, seg, cmd, seg, seg, seg)
+	}
+	return fmt.Sprintf(`mkdir -p /tmp/draxel_steps/%s
+%s
+echo success > /tmp/draxel_steps/%s/outcome
+if [ -f /tmp/github_output ]; then cp /tmp/github_output /tmp/draxel_steps/%s/outputs; fi`, seg, cmd, seg, seg)
+}
+
+func setupActionCacheMounts(jobID, uses string) []CacheMountSpec {
+	switch {
+	case strings.HasPrefix(uses, "actions/setup-go"):
+		return []CacheMountSpec{
+			{ID: sanitizeCacheID(jobID, "setup-go", "/go/pkg/mod"), Path: "/go/pkg/mod"},
+			{ID: sanitizeCacheID(jobID, "setup-go", "/root/.cache/go-build"), Path: "/root/.cache/go-build"},
+		}
+	case strings.HasPrefix(uses, "actions/setup-node"):
+		return []CacheMountSpec{
+			{ID: sanitizeCacheID(jobID, "setup-node", "/root/.npm"), Path: "/root/.npm"},
+		}
+	case strings.HasPrefix(uses, "actions/setup-python"):
+		return []CacheMountSpec{
+			{ID: sanitizeCacheID(jobID, "setup-python", "/root/.cache/pip"), Path: "/root/.cache/pip"},
+		}
+	default:
+		return nil
+	}
+}
+
+func parseTimeoutMinutes(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func wrapWithGitHubEnv(cmd string) string {
