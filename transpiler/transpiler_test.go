@@ -570,3 +570,63 @@ jobs:
 		}
 	}
 }
+
+func TestTranspileArtifactsAndOutputs(t *testing.T) {
+	const wf = `
+name: ArtOut
+on: [push]
+jobs:
+  build:
+    runs-on: alpine-latest
+    outputs:
+      ver: ${{ steps.s1.outputs.ver }}
+    steps:
+      - id: s1
+        run: echo "ver=2.0" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg
+          path: dist/bin
+  use:
+    runs-on: busybox
+    needs: [build]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg
+          path: out
+      - run: echo "${{ needs.build.outputs.ver }}"
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawUpload, sawDownload, sawExportOutputs, sawNeedsMount bool
+	for _, op := range ops {
+		exec := op.GetExec()
+		if exec == nil {
+			continue
+		}
+		joined := strings.Join(exec.Meta.Args, " ")
+		if strings.Contains(joined, "/tmp/draxel_artifacts/pkg") && strings.Contains(joined, "cp -a") {
+			sawUpload = true
+		}
+		if strings.Contains(joined, "/.draxel/needs/build/tmp/draxel_artifacts/pkg") {
+			sawDownload = true
+		}
+		if strings.Contains(joined, "__draxel_kv /tmp/draxel_steps/s1/outputs ver") {
+			sawExportOutputs = true
+		}
+		if strings.Contains(joined, "__draxel_kv /.draxel/needs/build/tmp/github_output ver") {
+			for _, m := range exec.Mounts {
+				if m.Dest == "/.draxel/needs/build" && m.Readonly {
+					sawNeedsMount = true
+				}
+			}
+		}
+	}
+	if !sawUpload || !sawDownload || !sawExportOutputs || !sawNeedsMount {
+		t.Fatalf("missing expected artifact/output wiring: upload=%v download=%v export=%v needsMount=%v", sawUpload, sawDownload, sawExportOutputs, sawNeedsMount)
+	}
+}

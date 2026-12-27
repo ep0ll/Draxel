@@ -24,9 +24,12 @@ import (
 )
 
 var (
-	secretRefPattern = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
-	exprRefPattern   = regexp.MustCompile(`\$\{\{\s*(.*?)\s*\}\}`)
-	decodeNodeMu     sync.Mutex
+	secretRefPattern     = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
+	stepOutputRefPattern = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
+	stepOutcomePattern   = regexp.MustCompile(`\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outcome\s*\}\}`)
+	needsOutputPattern   = regexp.MustCompile(`\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}`)
+	exprRefPattern       = regexp.MustCompile(`\$\{\{\s*(.*?)\s*\}\}`)
+	decodeNodeMu         sync.Mutex
 )
 
 // WorkflowSummary contains inspected metadata for BuildKit subrequests
@@ -833,10 +836,16 @@ func transpileJob(
 			continue
 		}
 		var err error
-		st, activeCaches, err = transpileStep(ctx, jobID, i, step, st, srcState, env, workDir, defaultShell, interp, activeCaches, opts)
+		st, activeCaches, err = transpileStep(ctx, jobID, i, step, st, srcState, depStates, env, workDir, defaultShell, interp, activeCaches, opts)
 		if err != nil {
 			return llb.Scratch(), image, err
 		}
+	}
+
+	// Materialize job-level `outputs:` mappings into /tmp/github_output so
+	// downstream `needs.<job>.outputs.<key>` references resolve cleanly.
+	if len(job.Outputs) > 0 {
+		st = emitJobOutputs(jobID, job.Outputs, st, workDir)
 	}
 
 	return st, image, nil
@@ -849,6 +858,7 @@ func transpileStep(
 	step *model.Step,
 	st llb.State,
 	srcState llb.State,
+	depStates map[string]llb.State,
 	jobEnv map[string]string,
 	workDir string,
 	defaultShell string,
@@ -957,9 +967,60 @@ func transpileStep(
 		return st, activeCaches, nil
 	}
 
+	// Handle `actions/upload-artifact@*` purely inside the job LLB state.
+	if strings.HasPrefix(step.Uses, "actions/upload-artifact") {
+		artName := interpolateString(interp, step.With["name"])
+		if artName == "" {
+			artName = "artifact"
+		}
+		rawPath := interpolateString(interp, step.With["path"])
+		if rawPath == "" {
+			rawPath = "."
+		}
+		st = st.Run(
+			llb.Args([]string{"/bin/sh", "-e", "-c", buildUploadArtifactScript(artName, rawPath, workDir)}),
+			llb.Dir(workDir),
+			llb.WithCustomName(fmt.Sprintf("[%s] upload-artifact %s", jobID, artName)),
+		).Root()
+		return st, activeCaches, nil
+	}
+
+	// Handle `actions/download-artifact@*` by copying from upstream `needs` job states.
+	if strings.HasPrefix(step.Uses, "actions/download-artifact") {
+		artName := interpolateString(interp, step.With["name"])
+		destDir := workDir
+		if p := interpolateString(interp, step.With["path"]); p != "" {
+			if path.IsAbs(p) {
+				destDir = p
+			} else {
+				destDir = path.Join(workDir, p)
+			}
+		}
+		runOpts := []llb.RunOption{
+			llb.Args([]string{"/bin/sh", "-e", "-c", buildDownloadArtifactScript(artName, destDir, depStates)}),
+			llb.Dir(workDir),
+			llb.WithCustomName(fmt.Sprintf("[%s] download-artifact %s", jobID, artName)),
+		}
+		var depIDs []string
+		for k := range depStates {
+			depIDs = append(depIDs, k)
+		}
+		sort.Strings(depIDs)
+		for _, depID := range depIDs {
+			runOpts = append(runOpts, llb.AddMount(
+				fmt.Sprintf("/.draxel/needs/%s", sanitizePathSegment(depID)),
+				depStates[depID],
+				llb.Readonly,
+			))
+		}
+		st = st.Run(runOpts...).Root()
+		return st, activeCaches, nil
+	}
+
 	// Handle `run:` steps.
 	if step.Run != "" {
-		cmd := rewriteSecretRefsForShell(interpolateString(interp, step.Run))
+		rawInterp := rewriteRuntimeRefsForShell(interpolateString(interp, step.Run))
+		cmd := rewriteSecretRefsForShell(rawInterp)
 		continueOnErr := evalContinueOnError(interp, step.RawContinueOnError)
 		if mins, ok := parseTimeoutMinutes(step.TimeoutMinutes); ok {
 			escaped := strings.ReplaceAll(cmd, "'", `'\''`)
@@ -1015,6 +1076,17 @@ func transpileStep(
 				llb.Scratch(),
 				llb.AsPersistentCacheDir(cm.ID, llb.CacheMountShared),
 			))
+		}
+
+		// Mount any upstream `needs` job states referenced via `${{ needs.<job>.outputs.* }}`.
+		for _, depID := range extractNeedsOutputJobs(step.Run, stepEnv) {
+			if ds, ok := depStates[depID]; ok {
+				runOpts = append(runOpts, llb.AddMount(
+					fmt.Sprintf("/.draxel/needs/%s", sanitizePathSegment(depID)),
+					ds,
+					llb.Readonly,
+				))
+			}
 		}
 
 		// Forward SSH agent sockets when configured.
@@ -1216,7 +1288,7 @@ func transpileLocalActionStep(
 			if sub.Name == "" {
 				sub.Name = fmt.Sprintf("%s (%d)", stepName, j+1)
 			}
-			st, activeCaches, err = transpileStep(ctx, jobID, idx*100+j, &sub, st, srcState, compEnv, workDir, defaultShell, compInterp, activeCaches, opts)
+			st, activeCaches, err = transpileStep(ctx, jobID, idx*100+j, &sub, st, srcState, nil, compEnv, workDir, defaultShell, compInterp, activeCaches, opts)
 			if err != nil {
 				return st, activeCaches, err
 			}
@@ -1298,8 +1370,101 @@ func parseTimeoutMinutes(raw string) (int, bool) {
 	return n, true
 }
 
+func emitJobOutputs(jobID string, outputs map[string]string, st llb.State, workDir string) llb.State {
+	var keys []string
+	for k := range outputs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("__draxel_kv() { [ -f \"$1\" ] && grep -E \"^$2=\" \"$1\" | tail -n1 | cut -d= -f2- || true; }\n")
+	b.WriteString("touch /tmp/github_output\n")
+	for _, k := range keys {
+		val := rewriteRuntimeRefsForShell(outputs[k])
+		fmt.Fprintf(&b, "printf '%%s=%%s\\n' %q \"%s\" >> /tmp/github_output\n", k, val)
+	}
+	return st.Run(
+		llb.Args([]string{"/bin/sh", "-e", "-c", b.String()}),
+		llb.Dir(workDir),
+		llb.WithCustomName(fmt.Sprintf("[%s] export job outputs", jobID)),
+	).Root()
+}
+
+func buildUploadArtifactScript(artName, rawPath, workDir string) string {
+	seg := sanitizePathSegment(artName)
+	var b strings.Builder
+	fmt.Fprintf(&b, "DEST='/tmp/draxel_artifacts/%s'\nrm -rf \"$DEST\" && mkdir -p \"$DEST\"\n", seg)
+	for _, p := range strings.Split(rawPath, "\n") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !path.IsAbs(p) {
+			p = path.Join(workDir, strings.TrimPrefix(p, "./"))
+		}
+		fmt.Fprintf(&b, "if [ -e %q ]; then cp -a %q \"$DEST/\"; fi\n", p, p)
+	}
+	return b.String()
+}
+
+func buildDownloadArtifactScript(artName, destDir string, depStates map[string]llb.State) string {
+	var depIDs []string
+	for k := range depStates {
+		depIDs = append(depIDs, k)
+	}
+	sort.Strings(depIDs)
+	var b strings.Builder
+	fmt.Fprintf(&b, "mkdir -p %q\n", destDir)
+	for _, depID := range depIDs {
+		seg := sanitizePathSegment(depID)
+		if artName != "" {
+			aseg := sanitizePathSegment(artName)
+			fmt.Fprintf(&b, "if [ -d '/.draxel/needs/%s/tmp/draxel_artifacts/%s' ]; then cp -a '/.draxel/needs/%s/tmp/draxel_artifacts/%s/.' %q/; fi\n", seg, aseg, seg, aseg, destDir)
+		} else {
+			fmt.Fprintf(&b, "if [ -d '/.draxel/needs/%s/tmp/draxel_artifacts' ]; then cp -a '/.draxel/needs/%s/tmp/draxel_artifacts/.' %q/; fi\n", seg, seg, destDir)
+		}
+	}
+	return b.String()
+}
+
+func rewriteRuntimeRefsForShell(s string) string {
+	s = stepOutputRefPattern.ReplaceAllStringFunc(s, func(m string) string {
+		sub := stepOutputRefPattern.FindStringSubmatch(m)
+		return fmt.Sprintf("$(__draxel_kv /tmp/draxel_steps/%s/outputs %s)", sanitizePathSegment(sub[1]), sub[2])
+	})
+	s = stepOutcomePattern.ReplaceAllStringFunc(s, func(m string) string {
+		sub := stepOutcomePattern.FindStringSubmatch(m)
+		return fmt.Sprintf("$(cat /tmp/draxel_steps/%s/outcome 2>/dev/null || echo skipped)", sanitizePathSegment(sub[1]))
+	})
+	s = needsOutputPattern.ReplaceAllStringFunc(s, func(m string) string {
+		sub := needsOutputPattern.FindStringSubmatch(m)
+		return fmt.Sprintf("$(__draxel_kv /.draxel/needs/%s/tmp/github_output %s)", sanitizePathSegment(sub[1]), sub[2])
+	})
+	return s
+}
+
+func extractNeedsOutputJobs(script string, stepEnv map[string]string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	scan := func(s string) {
+		for _, m := range needsOutputPattern.FindAllStringSubmatch(s, -1) {
+			if !seen[m[1]] {
+				seen[m[1]] = true
+				out = append(out, m[1])
+			}
+		}
+	}
+	scan(script)
+	for _, v := range stepEnv {
+		scan(v)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func wrapWithGitHubEnv(cmd string) string {
 	return `touch /tmp/github_env /tmp/github_path /tmp/github_output /tmp/github_step_summary
+__draxel_kv() { [ -f "$1" ] && grep -E "^$2=" "$1" | tail -n1 | cut -d= -f2- || true; }
 if [ -s /tmp/github_env ]; then
   set -a
   . /tmp/github_env
@@ -1475,7 +1640,7 @@ func interpolateString(interp exprparser.Interpreter, s string) string {
 		return s
 	}
 	return exprRefPattern.ReplaceAllStringFunc(s, func(match string) string {
-		if secretRefPattern.MatchString(match) {
+		if secretRefPattern.MatchString(match) || stepOutputRefPattern.MatchString(match) || stepOutcomePattern.MatchString(match) || needsOutputPattern.MatchString(match) {
 			return match
 		}
 		res, err := interp.Evaluate(match, exprparser.DefaultStatusCheckNone)

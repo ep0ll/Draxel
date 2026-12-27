@@ -1,0 +1,48 @@
+name: Artifacts and Outputs
+
+on: [push]
+
+jobs:
+  build:
+    runs-on: alpine-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - id: meta
+        name: Compute version
+        run: echo "version=1.2.3" >> "$GITHUB_OUTPUT"
+      - id: may_fail
+        name: Soft failure
+        continue-on-error: true
+        run: exit 1
+      - name: Check step output & outcome
+        run: |
+          echo "step-version=${{ steps.meta.outputs.version }}"
+          echo "soft-outcome=${{ steps.may_fail.outcome }}"
+          test "${{ steps.meta.outputs.version }}" = "1.2.3"
+          test "${{ steps.may_fail.outcome }}" = "failure"
+      - name: Create build artifact
+        run: |
+          mkdir -p dist
+          echo "built-${{ steps.meta.outputs.version }}" > dist/app.txt
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-dist
+          path: dist/app.txt
+
+  verify:
+    runs-on: busybox
+    needs: [build]
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-dist
+          path: out
+      - name: Verify cross-job output and artifact
+        run: |
+          echo "needs-version=${{ needs.build.outputs.version }}"
+          echo "artifact-content=$(cat out/app.txt)"
+          test "${{ needs.build.outputs.version }}" = "1.2.3"
+          test "$(cat out/app.txt)" = "built-1.2.3"
