@@ -95,7 +95,11 @@ func transpileStep(
 			if !strings.Contains(repoURL, "://") {
 				repoURL = "https://github.com/" + repo + ".git"
 			}
-			checkoutSrc = llb.Git(repoURL, ref, llb.WithCustomName(fmt.Sprintf("[%s] git %s@%s", jobID, repo, ref)))
+			gitOpts := []llb.GitOption{llb.WithCustomName(fmt.Sprintf("[%s] git %s@%s", jobID, repo, ref))}
+			if strings.EqualFold(resolvedWith["persist-credentials"], "true") || resolvedWith["fetch-depth"] == "0" || strings.EqualFold(resolvedWith["submodules"], "true") || strings.EqualFold(resolvedWith["submodules"], "recursive") {
+				gitOpts = append(gitOpts, llb.KeepGitDir())
+			}
+			checkoutSrc = llb.Git(repoURL, ref, gitOpts...)
 		}
 		st = st.File(
 			llb.Copy(checkoutSrc, "/", destDir, &llb.CopyInfo{
@@ -126,13 +130,17 @@ func transpileStep(
 		return st, activeCaches, nil
 	}
 
-	// `actions/setup-{go,node,python}` -> persistent BuildKit cache mounts.
+	// `actions/setup-{go,node,python}` -> persistent BuildKit cache mounts,
+	// plus opt-in OCI toolchain provisioning via --build-arg DRAXEL_SETUP_TOOLCHAINS=true.
 	if extraCaches := setupActionCacheMounts(jobID, step.Uses); len(extraCaches) > 0 {
 		activeCaches = append(activeCaches, extraCaches...)
+		if opts.SetupToolchains {
+			st = applySetupToolchain(jobID, step.Uses, resolvedWith, st, opts)
+		}
 		return st, activeCaches, nil
 	}
 
-	// `actions/upload-artifact@*` -> pure LLB artifact dir.
+	// `actions/upload-artifact@*` -> pure LLB artifact dir (with globs & if-no-files-found).
 	if strings.HasPrefix(step.Uses, "actions/upload-artifact") {
 		artName := resolvedWith["name"]
 		if artName == "" {
@@ -142,20 +150,24 @@ func transpileStep(
 		if rawPath == "" {
 			rawPath = "."
 		}
+		ifNoFiles := strings.ToLower(strings.TrimSpace(resolvedWith["if-no-files-found"]))
 		st = st.Run(
-			llb.Args([]string{"/bin/sh", "-e", "-c", buildUploadArtifactScript(artName, rawPath, workDir)}),
+			llb.Args([]string{"/bin/sh", "-e", "-c", buildUploadArtifactScript(artName, rawPath, workDir, ifNoFiles)}),
 			llb.Dir(workDir),
 			llb.WithCustomName(fmt.Sprintf("[%s] upload-artifact %s", jobID, artName)),
 		).Root()
 		return st, activeCaches, nil
 	}
 
-	// `actions/download-artifact@*` -> copy from upstream `needs` job states.
+	// `actions/download-artifact@*` -> copy from upstream `needs` job states
+	// (supports `name`, `pattern`, and `merge-multiple`).
 	if strings.HasPrefix(step.Uses, "actions/download-artifact") {
 		artName := resolvedWith["name"]
+		pattern := resolvedWith["pattern"]
+		mergeMultiple := strings.EqualFold(resolvedWith["merge-multiple"], "true")
 		destDir := resolvePath(workDir, resolvedWith["path"])
 		runOpts := []llb.RunOption{
-			llb.Args([]string{"/bin/sh", "-e", "-c", buildDownloadArtifactScript(artName, destDir, depStates)}),
+			llb.Args([]string{"/bin/sh", "-e", "-c", buildDownloadArtifactScript(artName, pattern, mergeMultiple, destDir, depStates)}),
 			llb.Dir(workDir),
 			llb.WithCustomName(fmt.Sprintf("[%s] download-artifact %s", jobID, artName)),
 		}
@@ -565,5 +577,46 @@ func transpileNodeActionStep(
 	runPhase("pre", spec.Pre, spec.PreIf)
 	runPhase("main", spec.Main, "")
 	runPhase("post", spec.Post, spec.PostIf)
+	return st
+}
+
+func applySetupToolchain(jobID, uses string, with map[string]string, st llb.State, opts Options) llb.State {
+	switch {
+	case strings.HasPrefix(uses, "actions/setup-go"):
+		ver := strings.TrimSpace(with["go-version"])
+		if ver == "" {
+			ver = "alpine"
+		} else {
+			ver = strings.TrimPrefix(ver, "v") + "-alpine"
+		}
+		tcImg := llb.Image("golang:"+ver, withMetaOpts(opts, fmt.Sprintf("[%s] toolchain golang:%s", jobID, ver))...)
+		return st.File(llb.Copy(tcImg, "/usr/local/go", "/usr/local/go", &llb.CopyInfo{CreateDestPath: true}),
+			llb.WithCustomName(fmt.Sprintf("[%s] install go %s", jobID, ver)),
+		).AddEnv("PATH", "/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+
+	case strings.HasPrefix(uses, "actions/setup-node"):
+		ver := strings.TrimSpace(with["node-version"])
+		if ver == "" {
+			ver = "22-alpine"
+		} else {
+			ver = strings.TrimPrefix(ver, "v") + "-alpine"
+		}
+		tcImg := llb.Image("node:"+ver, withMetaOpts(opts, fmt.Sprintf("[%s] toolchain node:%s", jobID, ver))...)
+		return st.File(llb.Copy(tcImg, "/usr/local/bin/node", "/usr/local/bin/node", &llb.CopyInfo{CreateDestPath: true}),
+			llb.WithCustomName(fmt.Sprintf("[%s] install node %s", jobID, ver)),
+		)
+
+	case strings.HasPrefix(uses, "actions/setup-python"):
+		ver := strings.TrimSpace(with["python-version"])
+		if ver == "" {
+			ver = "3-alpine"
+		} else {
+			ver = ver + "-alpine"
+		}
+		tcImg := llb.Image("python:"+ver, withMetaOpts(opts, fmt.Sprintf("[%s] toolchain python:%s", jobID, ver))...)
+		return st.File(llb.Copy(tcImg, "/usr/local", "/usr/local", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
+			llb.WithCustomName(fmt.Sprintf("[%s] install python %s", jobID, ver)),
+		)
+	}
 	return st
 }

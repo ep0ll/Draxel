@@ -1,0 +1,54 @@
+name: Phase 3 Verification
+run-name: "Draxel Phase 3 (${{ inputs.env }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: local
+      items:
+        default: '["x","y"]'
+
+jobs:
+  dyn_matrix:
+    runs-on: alpine-latest
+    strategy:
+      matrix:
+        item: ${{ fromJSON(inputs.items) }}
+    steps:
+      - name: Dynamic item ${{ matrix.item }}
+        run: |
+          echo "item=${{ matrix.item }}"
+          echo "run_name=$GITHUB_RUN_NAME"
+          test -f "$GITHUB_EVENT_PATH"
+          cat "$GITHUB_EVENT_PATH"
+
+  glob_artifacts:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify hashFiles and create logs
+        run: |
+          echo "go-mod-hash=${{ hashFiles('go.mod') }}"
+          test -n "${{ hashFiles('go.mod') }}"
+          mkdir -p logs
+          echo "log-a" > logs/a.log
+          echo "log-b" > logs/b.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: logs-bundle
+          path: logs/*.log
+          if-no-files-found: error
+
+  consume_globs:
+    runs-on: busybox
+    needs: [glob_artifacts]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: logs-bundle
+          path: fetched
+      - run: |
+          ls -la fetched
+          test "$(cat fetched/a.log)" = "log-a"
+          test "$(cat fetched/b.log)" = "log-b"

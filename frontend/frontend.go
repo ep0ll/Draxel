@@ -332,12 +332,13 @@ func handleLint(src *Source, data []byte, opts map[string]string) (*lint.LintRes
 		}
 		return results, nil
 	}
-	for _, w := range summary.Warnings {
+	for _, lw := range summary.LintWarnings {
 		results.Warnings = append(results.Warnings, lint.Warning{
 			RuleName: "DraxelCompatibility",
-			Detail:   w,
+			Detail:   lw.Message,
 			Location: &pb.Location{
 				SourceIndex: int32(srcIdx),
+				Ranges:      WrapRange(lw.Line),
 			},
 		})
 	}

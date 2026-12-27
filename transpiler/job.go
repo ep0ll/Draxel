@@ -1,7 +1,9 @@
 package transpiler
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
@@ -11,6 +13,7 @@ import (
 	"github.com/moby/buildkit/solver/pb"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
+	"gopkg.in/yaml.v3"
 )
 
 // Transpile converts a GitHub Actions workflow YAML file into a BuildKit LLB State.
@@ -87,7 +90,7 @@ func TranspileWithResult(ctx context.Context, data []byte, srcState llb.State, o
 				continue
 			}
 
-			matrices, err := getJobMatrixes(job)
+			matrices, err := getJobMatrixes(ctx, wf, job, opts)
 			if err != nil {
 				return nil, fmt.Errorf("job %q: invalid matrix: %w", jobID, err)
 			}
@@ -304,7 +307,7 @@ func transpileReusableWorkflow(
 	return res, nil
 }
 
-func getJobMatrixes(job *model.Job) ([]map[string]any, error) {
+func getJobMatrixes(ctx context.Context, wf *model.Workflow, job *model.Job, opts Options) ([]map[string]any, error) {
 	if job.Strategy == nil || job.Strategy.RawMatrix.Kind == 0 {
 		return []map[string]any{nil}, nil
 	}
@@ -315,9 +318,12 @@ func getJobMatrixes(job *model.Job) ([]map[string]any, error) {
 		return mErr
 	})
 	if err != nil {
-		// Real-world workflows frequently use dynamic `${{ fromJSON(...) }}` matrix
-		// axes that can only be resolved at runtime. Fall back to a single variant.
+		// Phase 3: try evaluating dynamic `${{ fromJSON(...) }}` matrix axes
+		// against workflow inputs/vars/env before falling back to a single variant.
 		if strings.Contains(err.Error(), "${{") {
+			if evaluated := evalDynamicMatrix(ctx, wf, job, opts); len(evaluated) > 0 {
+				return evaluated, nil
+			}
 			return []map[string]any{nil}, nil
 		}
 		return nil, err
@@ -326,6 +332,66 @@ func getJobMatrixes(job *model.Job) ([]map[string]any, error) {
 		return []map[string]any{nil}, nil
 	}
 	return matrices, nil
+}
+
+func evalDynamicMatrix(ctx context.Context, wf *model.Workflow, job *model.Job, opts Options) []map[string]any {
+	raw := make(map[string]yaml.Node)
+	if err := job.Strategy.RawMatrix.Decode(&raw); err != nil {
+		return nil
+	}
+	interp := exprparser.NewInterpeter(&exprparser.EvaluationEnvironment{
+		Github:    buildGitHubContext("", opts),
+		Env:       mergeMaps(wf.Env, opts.Env),
+		Vars:      opts.Vars,
+		Inputs:    toAnyMap(opts.Inputs),
+		HashFiles: makeHashFilesFunc(ctx, opts.ReadFile),
+	}, exprparser.Config{Run: &model.Run{Workflow: wf}, WorkingDir: opts.WorkspaceDir, Context: "job"})
+
+	axes := make(map[string][]any, len(raw))
+	var axisNames []string
+	for k, node := range raw {
+		if k == "include" || k == "exclude" {
+			continue
+		}
+		if node.Kind == yaml.ScalarNode && strings.Contains(node.Value, "${{") {
+			res, err := interp.Evaluate(node.Value, exprparser.DefaultStatusCheckNone)
+			if err != nil {
+				return nil
+			}
+			if list, ok := res.([]any); ok {
+				axes[k] = list
+				axisNames = append(axisNames, k)
+				continue
+			}
+			return nil
+		}
+		var list []any
+		if err := node.Decode(&list); err != nil {
+			return nil
+		}
+		axes[k] = list
+		axisNames = append(axisNames, k)
+	}
+	if len(axisNames) == 0 {
+		return nil
+	}
+	sort.Strings(axisNames)
+	out := []map[string]any{{}}
+	for _, name := range axisNames {
+		var next []map[string]any
+		for _, base := range out {
+			for _, v := range axes[name] {
+				cp := make(map[string]any, len(base)+1)
+				for k, bv := range base {
+					cp[k] = bv
+				}
+				cp[name] = v
+				next = append(next, cp)
+			}
+		}
+		out = next
+	}
+	return out
 }
 
 func transpileJob(
@@ -400,14 +466,15 @@ func transpileJob(
 	}
 
 	evalEnv := &exprparser.EvaluationEnvironment{
-		Github:   ghCtx,
-		Job:      &model.JobContext{Status: "success"},
-		Env:      env,
-		Vars:     opts.Vars,
-		Strategy: strategyCtx,
-		Matrix:   matrix,
-		Inputs:   toAnyMap(opts.Inputs),
-		Runner:   map[string]any{"os": runnerOS, "arch": runnerArch, "temp": "/tmp"},
+		Github:    ghCtx,
+		Job:       &model.JobContext{Status: "success"},
+		Env:       env,
+		Vars:      opts.Vars,
+		Strategy:  strategyCtx,
+		Matrix:    matrix,
+		Inputs:    toAnyMap(opts.Inputs),
+		Runner:    map[string]any{"os": runnerOS, "arch": runnerArch, "temp": "/tmp"},
+		HashFiles: makeHashFilesFunc(ctx, opts.ReadFile),
 	}
 	for _, j := range wf.Jobs {
 		if j != nil && j.Result == "" {
@@ -417,6 +484,27 @@ func transpileJob(
 	runCtx := &model.Run{Workflow: wf, JobID: baseJobID}
 	jobInterp := exprparser.NewInterpeter(evalEnv, exprparser.Config{Run: runCtx, WorkingDir: opts.WorkspaceDir, Context: "job"})
 	interp := exprparser.NewInterpeter(evalEnv, exprparser.Config{Run: runCtx, WorkingDir: opts.WorkspaceDir, Context: "step"})
+
+	// Phase 3: evaluate `run-name` expression now that github/inputs/vars are populated.
+	if meta != nil && meta.RunName != "" {
+		env["GITHUB_RUN_NAME"] = interpolateString(jobInterp, meta.RunName)
+	}
+
+	// Materialize GITHUB_EVENT_PATH payload JSON.
+	eventJSON := opts.EventJSON
+	if eventJSON == "" {
+		if dt, err := json.Marshal(map[string]any{
+			"event_name": ghCtx.EventName,
+			"repository": map[string]any{"full_name": ghCtx.Repository},
+			"ref":        ghCtx.Ref,
+			"sha":        ghCtx.Sha,
+			"actor":      ghCtx.Actor,
+			"inputs":     opts.Inputs,
+		}); err == nil {
+			eventJSON = string(dt)
+		}
+	}
+	env["GITHUB_EVENT_PATH"] = "/tmp/github_event.json"
 
 	// Phase 1 Bug 1 fix: interpolate runs-on labels BEFORE RunnerImageMap lookup.
 	image := resolveJobImage(job, interp, opts)
@@ -496,6 +584,12 @@ func transpileJob(
 	}
 
 	st = st.Dir(workDir)
+	// Write /tmp/github_event.json once per job so steps reading $GITHUB_EVENT_PATH work.
+	if eventJSON != "" {
+		var buf bytes.Buffer
+		buf.WriteString(eventJSON)
+		st = st.File(llb.Mkfile("/tmp/github_event.json", 0644, buf.Bytes()), llb.WithCustomName(fmt.Sprintf("[%s] write GITHUB_EVENT_PATH", jobID)))
+	}
 
 	// Evaluate job-level `if` condition if present.
 	if rawIf := strings.TrimSpace(job.If.Value); rawIf != "" && rawIf != "success()" {

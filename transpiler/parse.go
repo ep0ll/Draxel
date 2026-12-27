@@ -15,6 +15,13 @@ import (
 
 var decodeNodeMu sync.Mutex
 
+// LintWarning carries a human-readable compatibility warning plus optional
+// 1-based YAML line number.
+type LintWarning struct {
+	Message string
+	Line    int
+}
+
 // WorkflowSummary contains inspected metadata for BuildKit subrequests
 // (targets, outline, lint).
 type WorkflowSummary struct {
@@ -29,6 +36,7 @@ type WorkflowSummary struct {
 	Inputs          map[string]string
 	CacheMounts     []CacheMountSpec
 	Warnings        []string
+	LintWarnings    []LintWarning
 }
 
 // JobSummary summarizes a single job in a workflow.
@@ -109,7 +117,9 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 		summary.Concurrency = meta.Concurrency
 		summary.Permissions = meta.Permissions
 		if meta.Concurrency != nil {
-			summary.Warnings = append(summary.Warnings, fmt.Sprintf("workflow concurrency group %q is metadata-only in pure BuildKit LLB", meta.Concurrency.Group))
+			msg := fmt.Sprintf("workflow concurrency group %q is metadata-only in pure BuildKit LLB", meta.Concurrency.Group)
+			summary.Warnings = append(summary.Warnings, msg)
+			summary.LintWarnings = append(summary.LintWarnings, LintWarning{Message: msg, Line: meta.Concurrency.Line})
 		}
 	}
 
@@ -154,14 +164,18 @@ func InspectWorkflow(data []byte, opts Options) (*WorkflowSummary, error) {
 			Description: desc,
 		})
 
+		addWarn := func(msg string, line int) {
+			summary.Warnings = append(summary.Warnings, msg)
+			summary.LintWarnings = append(summary.LintWarnings, LintWarning{Message: msg, Line: line})
+		}
 		if len(job.Services) > 0 {
-			summary.Warnings = append(summary.Warnings, fmt.Sprintf("job %q declares services which are not started as sidecar daemons in pure LLB", id))
+			addWarn(fmt.Sprintf("job %q declares services which are not started as sidecar daemons in pure LLB", id), job.If.Line)
 		}
 		if c := job.Container(); c != nil && len(c.Ports) > 0 {
-			summary.Warnings = append(summary.Warnings, fmt.Sprintf("job %q declares container.ports which are metadata-only in pure BuildKit LLB", id))
+			addWarn(fmt.Sprintf("job %q declares container.ports which are metadata-only in pure BuildKit LLB", id), job.RawContainer.Line)
 		}
 		if job.Strategy != nil && job.Strategy.MaxParallelString != "" {
-			summary.Warnings = append(summary.Warnings, fmt.Sprintf("job %q sets strategy.max-parallel=%s (BuildKit controls scheduling concurrency)", id, job.Strategy.MaxParallelString))
+			addWarn(fmt.Sprintf("job %q sets strategy.max-parallel=%s (BuildKit controls scheduling concurrency)", id, job.Strategy.MaxParallelString), job.Strategy.RawMatrix.Line)
 		}
 
 		for _, s := range job.Steps {

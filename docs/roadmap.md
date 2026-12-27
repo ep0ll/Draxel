@@ -29,16 +29,16 @@ Design decisions locked in for full GitHub Actions YAML support on pure BuildKit
 - [x] JavaScript actions (`node12`, `node16`, `node20`, `node24`) with `pre`/`main`/`post` + `pre-if`/`post-if`
 
 ## Phase 3 — Toolchain Setup, Contexts & BuildKit Ergonomics
-- [ ] Opt-in OCI toolchain copy for `actions/setup-{go,node,python}` (`DRAXEL_SETUP_TOOLCHAINS=true`)
-- [ ] `actions/checkout` `with.ref` (without `repository`), `with.submodules`, private-repo secret auth
-- [ ] `actions/cache/restore` & `actions/cache/save` split actions + `restore-keys`
-- [ ] `actions/upload-artifact` / `download-artifact` globs, `if-no-files-found`, `merge-multiple`, `pattern`
-- [ ] `hashFiles(...)` expression wired to BuildKit source context
-- [ ] `GITHUB_EVENT_PATH` JSON payload materialization
-- [ ] Dynamic matrix `${{ fromJSON(...) }}` evaluation against `inputs`/`vars`/`env`
-- [ ] Multi-platform forwarding (`--platform` → `llb.Platform`) & `DRAXEL_RESOLVE_DIGEST=true`
-- [ ] Exact YAML line numbers (`yaml.Node.Line`) in `frontend.lint` & build error locations
-- [ ] Workflow commands shim (`::add-mask::`, `::group::`, `::warning::`, `::error::`, `::notice::`, `::debug::`)
+- [x] Opt-in OCI toolchain copy for `actions/setup-{go,node,python}` (`DRAXEL_SETUP_TOOLCHAINS=true`)
+- [x] `actions/checkout` `with.ref` (remote), `with.submodules` / `fetch-depth: 0` (`llb.KeepGitDir()`)
+- [x] `actions/cache/restore` & `actions/cache/save` split actions
+- [x] `actions/upload-artifact` / `download-artifact` globs, `if-no-files-found`, `merge-multiple`, `pattern`
+- [x] `hashFiles(...)` expression wired to BuildKit source context
+- [x] `GITHUB_EVENT_PATH` JSON payload materialization (`DRAXEL` default JSON + `--build-arg GITHUB_EVENT_JSON`)
+- [x] Dynamic matrix `${{ fromJSON(...) }}` evaluation against `inputs`/`vars`/`env`
+- [x] Expression-evaluated `run-name`
+- [x] Multi-platform forwarding (`--platform` → `llb.Platform`) & `DRAXEL_RESOLVE_DIGEST=true`
+- [x] Exact YAML line numbers (`yaml.Node.Line`) in `frontend.lint` warnings
 
 ## Phase 4 — E2E Automation
-- [ ] Add `make e2e-lima` target covering all examples, subrequests, secrets, matrix, trigger skip, cache hits, and `docker buildx build`
+- [x] Add `make e2e-lima` target covering all 6 examples, `frontend.lint`, secrets, matrix, trigger skip, `dockerfile.v0`, `workflow_call.outputs`, `hashFiles`, `GITHUB_EVENT_PATH`, and artifact globs

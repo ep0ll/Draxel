@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/containerd/platforms"
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/client/llb/sourceresolver"
 	"github.com/nektos/act/pkg/exprparser"
@@ -75,7 +77,42 @@ func withMetaOpts(opts Options, customName string) []llb.ImageOption {
 	if opts.MetaResolver != nil {
 		imgOpts = append(imgOpts, llb.WithMetaResolver(opts.MetaResolver))
 	}
+	if opts.ResolveDigest {
+		imgOpts = append(imgOpts, llb.ResolveDigest(true))
+	}
+	if opts.Platform != "" {
+		if p, err := platforms.Parse(opts.Platform); err == nil {
+			imgOpts = append(imgOpts, llb.Platform(p))
+		}
+	}
 	return imgOpts
+}
+
+func makeHashFilesFunc(ctx context.Context, readFile ReadFileFunc) func([]reflect.Value) (any, error) {
+	return func(args []reflect.Value) (any, error) {
+		if readFile == nil || len(args) == 0 {
+			return "", nil
+		}
+		h := sha256.New()
+		matched := false
+		for _, a := range args {
+			pattern := strings.TrimSpace(fmt.Sprint(a.Interface()))
+			if pattern == "" || strings.HasPrefix(pattern, "!") {
+				continue
+			}
+			dt, err := readFile(ctx, pattern)
+			if err != nil {
+				continue
+			}
+			sum := sha256.Sum256(dt)
+			h.Write(sum[:])
+			matched = true
+		}
+		if !matched {
+			return "", nil
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
 }
 
 func buildGitHubContext(jobID string, opts Options) *model.GithubContext {

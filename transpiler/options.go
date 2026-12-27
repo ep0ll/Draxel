@@ -105,8 +105,20 @@ type Options struct {
 	NetworkMode string
 
 	// Platform is the target OCI platform (e.g. "linux/amd64", "linux/arm64"),
-	// used to populate `runner.arch` / `runner.os` contexts.
+	// used to populate `runner.arch` / `runner.os` and forward llb.Platform.
 	Platform string
+
+	// SetupToolchains enables copying requested toolchains (Go/Node/Python)
+	// from official OCI images when actions/setup-* is used.
+	SetupToolchains bool
+
+	// ResolveDigest pins resolved image references to immutable digests via
+	// llb.ResolveDigest(true).
+	ResolveDigest bool
+
+	// EventJSON holds an optional raw GitHub event payload JSON materialized
+	// to /tmp/github_event.json and exposed via GITHUB_EVENT_PATH.
+	EventJSON string
 
 	// EnforceTriggers enables `on.<event>` trigger matching via act/pkg/workflowpattern.
 	// Also enabled automatically when Branch, Tag, ChangedFiles, or EventAction is set.
@@ -147,6 +159,7 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 		WorkspaceDir:   opts["build-arg:DRAXEL_WORKSPACE"],
 		NetworkMode:    opts["build-arg:DRAXEL_NETWORK"],
 		Platform:       opts["platform"],
+		EventJSON:      opts["build-arg:GITHUB_EVENT_JSON"],
 		Branch:         opts["build-arg:DRAXEL_BRANCH"],
 		Tag:            opts["build-arg:DRAXEL_TAG"],
 		EventAction:    opts["build-arg:DRAXEL_EVENT_ACTION"],
@@ -155,6 +168,12 @@ func OptionsFromBuildOpts(opts map[string]string) Options {
 		Inputs:         make(map[string]string),
 		BuildArgs:      make(map[string]string),
 		RunnerImageMap: DefaultRunnerImages(),
+	}
+	if strings.EqualFold(opts["build-arg:DRAXEL_SETUP_TOOLCHAINS"], "true") {
+		o.SetupToolchains = true
+	}
+	if strings.EqualFold(opts["build-arg:DRAXEL_RESOLVE_DIGEST"], "true") {
+		o.ResolveDigest = true
 	}
 	if strings.EqualFold(opts["build-arg:DRAXEL_ENFORCE_TRIGGERS"], "true") {
 		o.EnforceTriggers = true

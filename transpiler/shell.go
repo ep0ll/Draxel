@@ -217,20 +217,30 @@ func emitCompositeOutputs(jobID, stepID string, outputs map[string]modelOutput, 
 	).Root()
 }
 
-func buildUploadArtifactScript(artName, rawPath, workDir string) string {
+func buildUploadArtifactScript(artName, rawPath, workDir, ifNoFiles string) string {
 	seg := sanitizePathSegment(artName)
 	var b strings.Builder
-	fmt.Fprintf(&b, "DEST='/tmp/draxel_artifacts/%s'\nrm -rf \"$DEST\" && mkdir -p \"$DEST\"\n", seg)
+	fmt.Fprintf(&b, "DEST='/tmp/draxel_artifacts/%s'\nrm -rf \"$DEST\" && mkdir -p \"$DEST\"\n_found=0\n", seg)
 	for _, p := range strings.Split(rawPath, "\n") {
 		if p = strings.TrimSpace(p); p != "" {
 			full := resolvePath(workDir, p)
-			fmt.Fprintf(&b, "if [ -e %q ]; then cp -a %q \"$DEST/\"; fi\n", full, full)
+			if strings.ContainsAny(full, "*?[") {
+				fmt.Fprintf(&b, "for _m in %s; do if [ -e \"$_m\" ]; then cp -a \"$_m\" \"$DEST/\"; _found=1; fi; done\n", full)
+			} else {
+				fmt.Fprintf(&b, "if [ -e %q ]; then cp -a %q \"$DEST/\"; _found=1; fi\n", full, full)
+			}
 		}
+	}
+	switch ifNoFiles {
+	case "error":
+		fmt.Fprintf(&b, "if [ \"$_found\" -eq 0 ]; then echo 'draxel: no files found for artifact %s' >&2; exit 1; fi\n", artName)
+	case "warn":
+		fmt.Fprintf(&b, "if [ \"$_found\" -eq 0 ]; then echo '::warning::no files found for artifact %s'; fi\n", artName)
 	}
 	return b.String()
 }
 
-func buildDownloadArtifactScript(artName, destDir string, depStates map[string]llb.State) string {
+func buildDownloadArtifactScript(artName, pattern string, mergeMultiple bool, destDir string, depStates map[string]llb.State) string {
 	depIDs := make([]string, 0, len(depStates))
 	for k := range depStates {
 		depIDs = append(depIDs, k)
@@ -240,10 +250,13 @@ func buildDownloadArtifactScript(artName, destDir string, depStates map[string]l
 	fmt.Fprintf(&b, "mkdir -p %q\n", destDir)
 	for _, depID := range depIDs {
 		seg := sanitizePathSegment(depID)
-		if artName != "" {
+		switch {
+		case artName != "":
 			aseg := sanitizePathSegment(artName)
 			fmt.Fprintf(&b, "if [ -d '/.draxel/needs/%s/tmp/draxel_artifacts/%s' ]; then cp -a '/.draxel/needs/%s/tmp/draxel_artifacts/%s/.' %q/; fi\n", seg, aseg, seg, aseg, destDir)
-		} else {
+		case pattern != "":
+			fmt.Fprintf(&b, "for _d in /.draxel/needs/%s/tmp/draxel_artifacts/%s; do [ -d \"$_d\" ] || continue; _n=\"$(basename \"$_d\")\"; if [ %v = true ]; then cp -a \"$_d/.\" %q/; else mkdir -p %q/\"$_n\" && cp -a \"$_d/.\" %q/\"$_n\"/; fi; done\n", seg, pattern, mergeMultiple, destDir, destDir, destDir)
+		default:
 			fmt.Fprintf(&b, "if [ -d '/.draxel/needs/%s/tmp/draxel_artifacts' ]; then cp -a '/.draxel/needs/%s/tmp/draxel_artifacts/.' %q/; fi\n", seg, seg, destDir)
 		}
 	}

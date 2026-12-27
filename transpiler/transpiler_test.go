@@ -1199,3 +1199,163 @@ jobs:
 		t.Errorf("expected workflow_call.outputs emission for built_ver")
 	}
 }
+
+func TestDynamicMatrixFromJSON(t *testing.T) {
+	const wf = `
+name: DynMatrix
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        default: '["one","two","three"]'
+jobs:
+  build:
+    runs-on: alpine-latest
+    strategy:
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    steps:
+      - name: Run ${{ matrix.target }}
+        run: echo "${{ matrix.target }}"
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	def, err := st.Marshal(context.Background())
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	raw, _ := json.Marshal(def.Metadata)
+	s := string(raw)
+	for _, want := range []string{"Run one", "Run two", "Run three"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("expected dynamic matrix step %q in LLB metadata", want)
+		}
+	}
+}
+
+func TestHashFilesRunNameAndEventPath(t *testing.T) {
+	const wf = `
+name: HashAndEvent
+run-name: "Run for ${{ inputs.env }}"
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        default: staging
+jobs:
+  check:
+    runs-on: alpine-latest
+    steps:
+      - run: echo "hash=${{ hashFiles('go.mod') }}"
+`
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{
+		EventJSON: `{"custom":true}`,
+		ReadFile: func(_ context.Context, name string) ([]byte, error) {
+			if name == "go.mod" {
+				return []byte("module example.com/test\n"), nil
+			}
+			return nil, context.DeadlineExceeded
+		},
+	})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawHash, sawRunName, sawEventPath, sawMkfile bool
+	for _, op := range ops {
+		if fileOp := op.GetFile(); fileOp != nil {
+			for _, a := range fileOp.Actions {
+				if mk := a.GetMkfile(); mk != nil && mk.Path == "/tmp/github_event.json" && strings.Contains(string(mk.Data), `"custom":true`) {
+					sawMkfile = true
+				}
+			}
+		}
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, "hash=") && !strings.Contains(joined, "hash=${{") {
+				sawHash = true
+			}
+			for _, e := range exec.Meta.Env {
+				if e == "GITHUB_RUN_NAME=Run for staging" {
+					sawRunName = true
+				}
+				if e == "GITHUB_EVENT_PATH=/tmp/github_event.json" {
+					sawEventPath = true
+				}
+			}
+		}
+	}
+	for k, ok := range map[string]bool{
+		"hash":      sawHash,
+		"runName":   sawRunName,
+		"eventPath": sawEventPath,
+		"mkfile":    sawMkfile,
+	} {
+		if !ok {
+			t.Errorf("expected %s in LLB graph", k)
+		}
+	}
+}
+
+func TestSetupToolchainsArtifactGlobsAndLintLines(t *testing.T) {
+	const wf = `
+name: ToolchainsAndGlobs
+on: [push]
+concurrency:
+  group: test-group
+jobs:
+  build:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: "logs/*.log"
+          if-no-files-found: error
+`
+	summary, err := InspectWorkflow([]byte(wf), Options{})
+	if err != nil {
+		t.Fatalf("InspectWorkflow failed: %v", err)
+	}
+	if len(summary.LintWarnings) == 0 || summary.LintWarnings[0].Line <= 0 {
+		t.Fatalf("expected lint warning with positive YAML line number, got %+v", summary.LintWarnings)
+	}
+
+	st, err := Transpile(context.Background(), []byte(wf), llb.Local("context"), Options{
+		SetupToolchains: true,
+		Platform:        "linux/arm64",
+	})
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	ops := unmarshalOps(t, st)
+	var sawGoImg, sawGlob, sawIfNoFiles bool
+	for _, op := range ops {
+		if src := op.GetSource(); src != nil && strings.Contains(src.Identifier, "golang:1.24-alpine") {
+			sawGoImg = true
+		}
+		if exec := op.GetExec(); exec != nil {
+			joined := strings.Join(exec.Meta.Args, " ")
+			if strings.Contains(joined, "for _m in /workspace/logs/*.log") {
+				sawGlob = true
+			}
+			if strings.Contains(joined, "no files found for artifact logs") {
+				sawIfNoFiles = true
+			}
+		}
+	}
+	for k, ok := range map[string]bool{
+		"goImg":      sawGoImg,
+		"glob":       sawGlob,
+		"ifNoFiles":  sawIfNoFiles,
+	} {
+		if !ok {
+			t.Errorf("expected %s in LLB graph", k)
+		}
+	}
+}

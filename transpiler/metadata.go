@@ -29,6 +29,7 @@ type WorkflowCallSecretSpec struct {
 type ConcurrencySpec struct {
 	Group            string
 	CancelInProgress string
+	Line             int
 }
 
 // EnvironmentSpec represents job-level `environment:`.
@@ -110,7 +111,7 @@ func decodeConcurrency(n yaml.Node) *ConcurrencySpec {
 	switch n.Kind {
 	case yaml.ScalarNode:
 		if n.Value != "" {
-			return &ConcurrencySpec{Group: n.Value}
+			return &ConcurrencySpec{Group: n.Value, Line: n.Line}
 		}
 	case yaml.MappingNode:
 		var raw struct {
@@ -121,6 +122,7 @@ func decodeConcurrency(n yaml.Node) *ConcurrencySpec {
 			return &ConcurrencySpec{
 				Group:            raw.Group,
 				CancelInProgress: raw.CancelInProgress.Value,
+				Line:             n.Line,
 			}
 		}
 	}
