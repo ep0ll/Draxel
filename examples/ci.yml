@@ -1,0 +1,25 @@
+# syntax=draxel:local
+name: Example CI
+
+on:
+  push:
+    branches: [main]
+
+env:
+  APP_ENV: ci
+
+jobs:
+  lint:
+    runs-on: alpine-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check files
+        run: ls -la && echo "env=${{ env.APP_ENV }}"
+
+  test:
+    runs-on: alpine-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        run: echo "running tests"

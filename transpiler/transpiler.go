@@ -11,13 +11,17 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
+	"gopkg.in/yaml.v3"
 )
 
-var secretRefPattern = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
+var (
+	secretRefPattern = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
+	exprRefPattern   = regexp.MustCompile(`\$\{\{\s*(.*?)\s*\}\}`)
+)
 
 // ParseWorkflow parses a GitHub Actions workflow YAML document using act's model.
 func ParseWorkflow(data []byte) (*model.Workflow, error) {
-	wf, err := model.ReadWorkflow(bytes.NewReader(data))
+	wf, err := model.ReadWorkflow(bytes.NewReader(data), false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse workflow YAML: %w", err)
 	}
@@ -174,7 +178,7 @@ func transpileJob(
 	for k, v := range opts.Env {
 		env[k] = v
 	}
-	for k, v := range job.Env {
+	for k, v := range decodeEnvNode(job.Env) {
 		env[k] = v
 	}
 
@@ -204,7 +208,9 @@ func transpileJob(
 		Env:    env,
 		Inputs: toAnyMap(opts.Inputs),
 	}
-	interp := exprparser.NewInterpoletter()
+	interp := exprparser.NewInterpeter(evalEnv, exprparser.Config{
+		WorkingDir: workDir,
+	})
 
 	for i, step := range job.Steps {
 		if step == nil {
@@ -232,7 +238,7 @@ func transpileJob(
 		}
 
 		if step.Run != "" {
-			cmd := interp.Interpolate(step.Run, evalEnv)
+			cmd := interpolateString(interp, step.Run)
 			runOpts := []llb.RunOption{
 				llb.Args([]string{"/bin/sh", "-e", "-c", cmd}),
 				llb.WithCustomName(fmt.Sprintf("[%s] %s", jobID, stepName)),
@@ -245,11 +251,12 @@ func transpileJob(
 			runOpts = append(runOpts, llb.Dir(stepDir))
 
 			// Apply merged env + step env deterministically.
-			mergedEnv := make(map[string]string, len(env)+len(step.Env))
+			stepEnv := decodeEnvNode(step.Env)
+			mergedEnv := make(map[string]string, len(env)+len(stepEnv))
 			for k, v := range env {
 				mergedEnv[k] = v
 			}
-			for k, v := range step.Env {
+			for k, v := range stepEnv {
 				mergedEnv[k] = v
 			}
 			keys := make([]string, 0, len(mergedEnv))
@@ -262,7 +269,7 @@ func transpileJob(
 			}
 
 			// Mount any referenced or configured BuildKit secrets.
-			for _, secretID := range collectSecrets(step.Run, step.Env, opts.Secrets) {
+			for _, secretID := range collectSecrets(step.Run, stepEnv, opts.Secrets) {
 				runOpts = append(runOpts, llb.AddSecret(
 					fmt.Sprintf("/run/secrets/%s", secretID),
 					llb.SecretID(secretID),
@@ -331,4 +338,31 @@ func toAnyMap(in map[string]string) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func decodeEnvNode(node yaml.Node) map[string]string {
+	if node.Kind == 0 {
+		return nil
+	}
+	var out map[string]string
+	if err := node.Decode(&out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func interpolateString(interp exprparser.Interpreter, s string) string {
+	if interp == nil || !strings.Contains(s, "${{") {
+		return s
+	}
+	return exprRefPattern.ReplaceAllStringFunc(s, func(match string) string {
+		if secretRefPattern.MatchString(match) {
+			return match
+		}
+		res, err := interp.Evaluate(match, exprparser.DefaultStatusCheckNone)
+		if err != nil || res == nil {
+			return match
+		}
+		return fmt.Sprint(res)
+	})
 }
