@@ -1,7 +1,7 @@
 LUMET_DIR := ../../lumet-rs
 CABI_DIR := $(abspath $(LUMET_DIR)/target/cabi)
 
-.PHONY: cabi check test test-lumet
+.PHONY: cabi check test test-lumet smoke-lima
 
 cabi:
 	cd $(LUMET_DIR) && scripts/build-cabi.sh
@@ -17,3 +17,7 @@ test-lumet:
 	DYLD_LIBRARY_PATH="$(CABI_DIR)$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH}" \
 	LD_LIBRARY_PATH="$(CABI_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
 	cargo test -p toolkit-buildkit --features lumet-cabi --all-targets
+
+smoke-lima:
+	limactl shell buildkit -- buildctl debug workers
+	limactl shell buildkit -- nerdctl images | grep draxel
