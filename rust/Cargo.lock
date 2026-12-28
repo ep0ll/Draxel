@@ -1274,6 +1274,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "toolkit-exec"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
+ "toolkit-io",
+]
+
+[[package]]
 name = "toolkit-glob"
 version = "0.1.0"
 dependencies = [

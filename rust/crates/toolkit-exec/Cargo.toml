@@ -1,0 +1,11 @@
+[package]
+name = "toolkit-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust port of @actions/exec backed by tokio::process and toolkit-io"
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+toolkit-io.workspace = true
