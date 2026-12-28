@@ -1283,6 +1283,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "toolkit-github"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toolkit-http-client",
+]
+
+[[package]]
 name = "toolkit-glob"
 version = "0.1.0"
 dependencies = [

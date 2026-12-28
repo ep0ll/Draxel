@@ -6,6 +6,7 @@ members = [
     "crates/toolkit-glob",
     "crates/toolkit-http-client",
     "crates/toolkit-exec",
+    "crates/toolkit-github",
     "crates/toolkit-buildkit",
 ]
 
@@ -50,4 +51,5 @@ toolkit-io = { path = "crates/toolkit-io" }
 toolkit-glob = { path = "crates/toolkit-glob" }
 toolkit-http-client = { path = "crates/toolkit-http-client" }
 toolkit-exec = { path = "crates/toolkit-exec" }
+toolkit-github = { path = "crates/toolkit-github" }
 toolkit-buildkit = { path = "crates/toolkit-buildkit" }
