@@ -149,12 +149,7 @@ impl Globber {
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) if self.options.omit_broken_symbolic_links => continue,
-                Err(e) => {
-                    return Err(GlobError::Io(io::Error::new(
-                        io::ErrorKind::Other,
-                        e.to_string(),
-                    )))
-                }
+                Err(e) => return Err(GlobError::Io(io::Error::other(e.to_string()))),
             };
 
             let path = entry.path();

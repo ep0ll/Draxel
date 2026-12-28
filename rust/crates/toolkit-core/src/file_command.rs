@@ -80,8 +80,7 @@ pub fn parse_kv_str(content: &str) -> HashMap<String, String> {
     let mut key = String::new();
     let mut val_lines: Vec<&str> = Vec::new();
 
-    for raw_line in content.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in content.lines() {
         if let Some(ref d) = delim {
             if line == d.as_str() {
                 out.insert(std::mem::take(&mut key), val_lines.join("\n"));

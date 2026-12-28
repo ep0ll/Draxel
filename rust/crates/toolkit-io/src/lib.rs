@@ -1,14 +1,17 @@
 //! Rust port of `@actions/io`.
 //!
-//! Provides `mkdir_p`, `rm_rf`, `cp`, `mv` (with cross-device `EXDEV` fallback
-//! for BuildKit overlayfs / persistent cache mount boundaries), `which`, and
-//! `find_in_path`.
+//! Provides 1:1 parity with `@actions/io` (`mkdir_p`, `rm_rf`, `cp`, `mv`,
+//! `which`, `find_in_path`) plus a cross-device `EXDEV` fallback in `mv` for
+//! BuildKit overlayfs and persistent cache mount boundaries.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use thiserror::Error;
-use walkdir::WalkDir;
+
+const MAX_COPY_DEPTH: usize = 255;
 
 /// Errors returned by `toolkit-io` operations.
 #[derive(Debug, Error)]
@@ -20,7 +23,13 @@ pub enum IoError {
         source: std::io::Error,
     },
 
-    #[error("source does not exist: {0}")]
+    #[error("a path argument must be provided")]
+    EmptyPath,
+
+    #[error("parameter 'tool' is required")]
+    EmptyTool,
+
+    #[error("no such file or directory: {0}")]
     NotFound(String),
 
     #[error("unable to locate executable file: {0}")]
@@ -29,8 +38,14 @@ pub enum IoError {
     #[error("destination already exists: {0}")]
     AlreadyExists(String),
 
+    #[error("'{dest}' and '{src}' are the same file")]
+    SameFile { src: String, dest: String },
+
     #[error("cannot copy or move directory {src} into itself or subdirectory {dest}")]
     SelfNested { src: String, dest: String },
+
+    #[error("file path must not contain `*`, `\"`, `<`, `>` or `|` on Windows")]
+    InvalidWindowsPath(String),
 }
 
 pub type Result<T> = std::result::Result<T, IoError>;
@@ -75,24 +90,52 @@ impl Default for MoveOptions {
 /// Create a directory and any missing parent directories.
 pub fn mkdir_p(fs_path: impl AsRef<Path>) -> Result<()> {
     let path = fs_path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err(IoError::EmptyPath);
+    }
     fs::create_dir_all(path).map_err(|e| io_err(path, e))
 }
 
 /// Recursively remove a file, symlink, or directory (no error if missing).
+/// Retries up to 3 times with a 300ms delay, matching `@actions/io`.
 pub fn rm_rf(input_path: impl AsRef<Path>) -> Result<()> {
     let path = input_path.as_ref();
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(path, e)),
-    };
-
-    if meta.file_type().is_symlink() || meta.is_file() {
-        fs::remove_file(path).map_err(|e| io_err(path, e))?;
-    } else if meta.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| io_err(path, e))?;
+    if cfg!(windows) {
+        let s = path.to_string_lossy();
+        if s.chars().any(|c| matches!(c, '*' | '"' | '<' | '>' | '|')) {
+            return Err(IoError::InvalidWindowsPath(s.into_owned()));
+        }
     }
-    Ok(())
+
+    let mut last_err = None;
+    for attempt in 0..=3 {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_err(path, e)),
+        };
+
+        let res = if meta.file_type().is_symlink() || meta.is_file() {
+            fs::remove_file(path)
+        } else if meta.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            return Ok(());
+        };
+
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+    }
+
+    Err(io_err(path, last_err.unwrap()))
 }
 
 /// Copy a file, symlink, or directory tree from `source` to `dest`.
@@ -100,71 +143,15 @@ pub fn cp(source: impl AsRef<Path>, dest: impl AsRef<Path>, options: CopyOptions
     let src = source.as_ref();
     let dst = dest.as_ref();
 
-    let src_meta = fs::symlink_metadata(src).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            IoError::NotFound(src.display().to_string())
-        } else {
-            io_err(src, e)
+    let dest_meta = fs::metadata(dst).ok();
+    if let Some(ref dm) = dest_meta {
+        if dm.is_file() && !options.force {
+            return Ok(());
         }
-    })?;
-
-    if src_meta.is_dir() {
-        if !options.recursive {
-            return Err(io_err(
-                src,
-                std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "cannot copy directory without recursive=true",
-                ),
-            ));
-        }
-
-        let target = if options.copy_source_directory && dst.exists() && dst.is_dir() {
-            match src.file_name() {
-                Some(name) => dst.join(name),
-                None => dst.to_path_buf(),
-            }
-        } else {
-            dst.to_path_buf()
-        };
-
-        let src_canon = fs::canonicalize(src).ok();
-        let target_canon = fs::canonicalize(&target).ok();
-        if let (Some(sc), Some(tc)) = (src_canon, target_canon) {
-            if tc.starts_with(&sc) && tc != sc {
-                return Err(IoError::SelfNested {
-                    src: src.display().to_string(),
-                    dest: target.display().to_string(),
-                });
-            }
-        }
-
-        mkdir_p(&target)?;
-        for entry in WalkDir::new(src).follow_links(false) {
-            let entry = entry.map_err(|e| {
-                io_err(
-                    e.path().unwrap_or(src),
-                    std::io::Error::new(std::io::ErrorKind::Other, e.to_string()),
-                )
-            })?;
-            let rel = entry.path().strip_prefix(src).unwrap_or(entry.path());
-            if rel.as_os_str().is_empty() {
-                continue;
-            }
-            let out_path = target.join(rel);
-            let ft = entry.file_type();
-            if ft.is_dir() {
-                mkdir_p(&out_path)?;
-            } else if ft.is_symlink() {
-                copy_symlink(entry.path(), &out_path, options.force)?;
-            } else {
-                copy_single_file(entry.path(), &out_path, options.force)?;
-            }
-        }
-        return Ok(());
     }
 
-    let final_dst = if dst.exists() && dst.is_dir() {
+    let target = if dest_meta.as_ref().is_some_and(|m| m.is_dir()) && options.copy_source_directory
+    {
         match src.file_name() {
             Some(name) => dst.join(name),
             None => dst.to_path_buf(),
@@ -173,42 +160,108 @@ pub fn cp(source: impl AsRef<Path>, dest: impl AsRef<Path>, options: CopyOptions
         dst.to_path_buf()
     };
 
-    if src_meta.file_type().is_symlink() {
-        copy_symlink(src, &final_dst, options.force)
+    let src_lmeta = fs::symlink_metadata(src).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            IoError::NotFound(src.display().to_string())
+        } else {
+            io_err(src, e)
+        }
+    })?;
+
+    if src_lmeta.is_dir() {
+        if !options.recursive {
+            return Err(io_err(
+                src,
+                std::io::Error::other(format!(
+                    "Failed to copy. {} is a directory, but tried to copy without recursive flag.",
+                    src.display()
+                )),
+            ));
+        }
+
+        if let (Ok(sc), Ok(tc)) = (fs::canonicalize(src), fs::canonicalize(&target)) {
+            if tc.starts_with(&sc) && tc != sc {
+                return Err(IoError::SelfNested {
+                    src: src.display().to_string(),
+                    dest: target.display().to_string(),
+                });
+            }
+        }
+
+        cp_dir_recursive(src, &target, 0, options.force)
     } else {
-        copy_single_file(src, &final_dst, options.force)
+        if is_same_file(src, &target) {
+            return Err(IoError::SameFile {
+                src: src.display().to_string(),
+                dest: target.display().to_string(),
+            });
+        }
+        copy_file(src, &target, options.force)
     }
 }
 
-fn copy_single_file(src: &Path, dst: &Path, force: bool) -> Result<()> {
-    if dst.exists() {
-        if !force {
-            return Err(IoError::AlreadyExists(dst.display().to_string()));
-        }
-        if dst.is_dir() {
-            rm_rf(dst)?;
+fn is_same_file(src: &Path, dst: &Path) -> bool {
+    if src == dst {
+        return true;
+    }
+    if let (Ok(sc), Ok(dc)) = (fs::canonicalize(src), fs::canonicalize(dst)) {
+        return sc == dc;
+    }
+    false
+}
+
+fn cp_dir_recursive(src_dir: &Path, dst_dir: &Path, depth: usize, force: bool) -> Result<()> {
+    if depth >= MAX_COPY_DEPTH {
+        return Ok(());
+    }
+    mkdir_p(dst_dir)?;
+
+    let entries = fs::read_dir(src_dir).map_err(|e| io_err(src_dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err(src_dir, e))?;
+        let name = entry.file_name();
+        let src_file = src_dir.join(&name);
+        let dst_file = dst_dir.join(&name);
+        let src_lmeta = fs::symlink_metadata(&src_file).map_err(|e| io_err(&src_file, e))?;
+
+        if src_lmeta.is_dir() {
+            cp_dir_recursive(&src_file, &dst_file, depth + 1, force)?;
+        } else {
+            copy_file(&src_file, &dst_file, force)?;
         }
     }
-    if let Some(parent) = dst.parent() {
-        if !parent.as_os_str().is_empty() {
-            mkdir_p(parent)?;
-        }
+
+    if let Ok(meta) = fs::metadata(src_dir) {
+        let _ = fs::set_permissions(dst_dir, meta.permissions());
     }
-    fs::copy(src, dst).map_err(|e| io_err(dst, e))?;
-    if let Ok(meta) = fs::metadata(src) {
-        let _ = fs::set_permissions(dst, meta.permissions());
+    Ok(())
+}
+
+fn copy_file(src: &Path, dst: &Path, force: bool) -> Result<()> {
+    let lmeta = fs::symlink_metadata(src).map_err(|e| io_err(src, e))?;
+    if lmeta.file_type().is_symlink() {
+        return copy_symlink(src, dst, force);
+    }
+
+    if !dst.exists() || force {
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                mkdir_p(parent)?;
+            }
+        }
+        fs::copy(src, dst).map_err(|e| io_err(dst, e))?;
+        if let Ok(meta) = fs::metadata(src) {
+            let _ = fs::set_permissions(dst, meta.permissions());
+        }
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn copy_symlink(src: &Path, dst: &Path, force: bool) -> Result<()> {
+fn copy_symlink(src: &Path, dst: &Path, _force: bool) -> Result<()> {
     let link_target = fs::read_link(src).map_err(|e| io_err(src, e))?;
     if fs::symlink_metadata(dst).is_ok() {
-        if !force {
-            return Err(IoError::AlreadyExists(dst.display().to_string()));
-        }
-        rm_rf(dst)?;
+        let _ = fs::remove_file(dst);
     }
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
@@ -220,7 +273,15 @@ fn copy_symlink(src: &Path, dst: &Path, force: bool) -> Result<()> {
 
 #[cfg(not(unix))]
 fn copy_symlink(src: &Path, dst: &Path, force: bool) -> Result<()> {
-    copy_single_file(src, dst, force)
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            mkdir_p(parent)?;
+        }
+    }
+    if !dst.exists() || force {
+        fs::copy(src, dst).map_err(|e| io_err(dst, e))?;
+    }
+    Ok(())
 }
 
 /// Move a file or directory from `source` to `dest`.
@@ -273,47 +334,66 @@ pub fn mv(source: impl AsRef<Path>, dest: impl AsRef<Path>, options: MoveOptions
 }
 
 fn is_cross_device(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        err.raw_os_error() == Some(18) // EXDEV on Linux/macOS
+    err.kind() == std::io::ErrorKind::CrossesDevices
+}
+
+/// True if `p` is rooted (leading `/` on Unix; drive letter or leading `\` on Windows).
+pub fn is_rooted(p: &str) -> Result<bool> {
+    if p.is_empty() {
+        return Err(IoError::EmptyPath);
     }
-    #[cfg(not(unix))]
-    {
-        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE on Windows
+    if cfg!(windows) {
+        let normalized = p.replace('/', "\\");
+        let bytes = normalized.as_bytes();
+        let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        Ok(normalized.starts_with('\\') || has_drive)
+    } else {
+        Ok(Path::new(p).has_root())
     }
 }
 
-/// Returns all paths matching `tool` in `PATH`.
-pub fn find_in_path(tool: &str) -> Vec<PathBuf> {
+/// Returns all occurrences of `tool` on `PATH` (or `[tool]` if rooted and executable).
+/// Relative paths containing a path separator return an empty list, matching `@actions/io`.
+pub fn find_in_path(tool: &str) -> Result<Vec<PathBuf>> {
     if tool.is_empty() {
-        return Vec::new();
+        return Err(IoError::EmptyTool);
     }
+
+    let extensions = windows_path_extensions();
+
+    if is_rooted(tool)? {
+        let candidate = PathBuf::from(tool);
+        return Ok(try_get_executable_path(&candidate, &extensions)
+            .into_iter()
+            .collect());
+    }
+
+    if tool.contains(std::path::MAIN_SEPARATOR) {
+        return Ok(Vec::new());
+    }
+
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let mut results = Vec::new();
+    let mut matches = Vec::new();
     for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(tool);
-        if is_executable(&candidate) {
-            results.push(candidate);
+        if let Some(found) = try_get_executable_path(&candidate, &extensions) {
+            matches.push(found);
         }
     }
-    results
+    Ok(matches)
 }
 
-/// Returns the first path matching `tool` in `PATH` (or as a direct path if it contains a separator).
+/// Returns the first path matching `tool` on `PATH` (or as a rooted path).
+/// When `check` is `true`, returns `IoError::ExecutableNotFound` if missing.
 pub fn which(tool: &str, check: bool) -> Result<Option<PathBuf>> {
-    if tool.contains('/') || (cfg!(windows) && tool.contains('\\')) {
-        let candidate = PathBuf::from(tool);
-        if is_executable(&candidate) {
-            return Ok(Some(candidate));
-        }
-        return if check {
-            Err(IoError::ExecutableNotFound(tool.to_string()))
-        } else {
-            Ok(None)
-        };
+    if tool.is_empty() {
+        return Err(IoError::EmptyTool);
     }
 
-    if let Some(found) = find_in_path(tool).into_iter().next() {
+    if let Some(found) = find_in_path(tool)?.into_iter().next() {
         return Ok(Some(found));
     }
 
@@ -324,8 +404,35 @@ pub fn which(tool: &str, check: bool) -> Result<Option<PathBuf>> {
     }
 }
 
+fn windows_path_extensions() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    std::env::var("PATHEXT")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn try_get_executable_path(file_path: &Path, extensions: &[String]) -> Option<PathBuf> {
+    if is_executable(file_path, extensions) {
+        return Some(file_path.to_path_buf());
+    }
+    for ext in extensions {
+        let mut s = file_path.as_os_str().to_os_string();
+        s.push(ext);
+        let candidate = PathBuf::from(s);
+        if is_executable(&candidate, extensions) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
+fn is_executable(path: &Path, _extensions: &[String]) -> bool {
     use std::os::unix::fs::PermissionsExt;
     match fs::metadata(path) {
         Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
@@ -334,8 +441,16 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
+fn is_executable(path: &Path, extensions: &[String]) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_uppercase()))
+        .unwrap_or_default();
+    extensions.iter().any(|valid| valid.to_uppercase() == ext)
 }
 
 #[cfg(test)]
@@ -352,10 +467,21 @@ mod tests {
     #[test]
     fn mkdir_cp_mv_rm_roundtrip() {
         let root = temp_root("roundtrip");
+        assert!(mkdir_p("").is_err());
+
         let src_dir = root.join("src/nested");
         mkdir_p(&src_dir).unwrap();
         let file = src_dir.join("hello.txt");
         fs::write(&file, "world").unwrap();
+
+        // Copying a file to itself errors.
+        assert!(matches!(
+            cp(&file, &file, CopyOptions::default()),
+            Err(IoError::SameFile { .. })
+        ));
+
+        // Copying directory without recursive=true errors.
+        assert!(cp(root.join("src"), root.join("bad"), CopyOptions::default()).is_err());
 
         let copy_dst = root.join("copy");
         cp(
@@ -373,21 +499,47 @@ mod tests {
             "world"
         );
 
+        // force=false on existing file leaves it intact without error.
+        let other = root.join("other.txt");
+        fs::write(&other, "new").unwrap();
+        let target_file = copy_dst.join("nested/hello.txt");
+        cp(
+            &other,
+            &target_file,
+            CopyOptions {
+                force: false,
+                ..CopyOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "world");
+
         let moved = root.join("moved.txt");
-        mv(copy_dst.join("nested/hello.txt"), &moved, MoveOptions::default()).unwrap();
+        mv(&target_file, &moved, MoveOptions::default()).unwrap();
         assert_eq!(fs::read_to_string(&moved).unwrap(), "world");
-        assert!(!copy_dst.join("nested/hello.txt").exists());
+        assert!(!target_file.exists());
 
         rm_rf(&root).unwrap();
         assert!(!root.exists());
     }
 
     #[test]
-    fn which_handles_existing_and_missing_tools() {
+    fn which_and_find_in_path_match_actions_io() {
+        assert!(matches!(which("", false), Err(IoError::EmptyTool)));
+        assert!(matches!(find_in_path(""), Err(IoError::EmptyTool)));
+
         let missing = "definitely_nonexistent_tool_xyz_12345";
         assert_eq!(which(missing, false).unwrap(), None);
-        assert!(which(missing, true).is_err());
+        assert!(matches!(which(missing, true), Err(IoError::ExecutableNotFound(_))));
+
+        // Relative path with separator returns empty list.
+        assert!(find_in_path("relative/bin/sh").unwrap().is_empty());
+
         #[cfg(unix)]
-        assert!(which("/bin/sh", true).unwrap().is_some());
+        {
+            assert!(is_rooted("/bin/sh").unwrap());
+            assert!(!is_rooted("bin/sh").unwrap());
+            assert!(which("/bin/sh", true).unwrap().is_some());
+        }
     }
 }
