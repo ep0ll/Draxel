@@ -1,0 +1,25 @@
+# Cargo build output
+/target/
+**/target/
+
+# Generated native C ABI artifacts (lumet-rs)
+/cabi/
+*.so
+*.dylib
+*.dll
+*.a
+
+# Rust backup & debug symbol files
+*.rs.bk
+*.pdb
+
+# Coverage artifacts
+*.profraw
+*.gcda
+*.gcno
+lcov.info
+
+# Local Cargo overrides & caches
+.cargo/registry/
+.cargo/git/
+.cargo/config.local.toml
