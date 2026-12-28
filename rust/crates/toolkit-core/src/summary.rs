@@ -7,6 +7,10 @@ use crate::error::{CoreError, Result};
 /// Environment variable pointing at the job step summary Markdown file.
 pub const SUMMARY_ENV_VAR: &str = "GITHUB_STEP_SUMMARY";
 
+/// Documentation URL for job step summaries.
+pub const SUMMARY_DOCS_URL: &str =
+    "https://docs.github.com/actions/using-workflows/workflow-commands-for-github-actions#adding-a-job-summary";
+
 /// A cell inside a GitHub Actions job summary table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableCell {

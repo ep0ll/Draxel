@@ -1,5 +1,8 @@
 use crate::error::{CoreError, Result};
 
+#[cfg(feature = "oidc")]
+use crate::{debug, set_secret};
+
 /// Build the OIDC token request URL from `ACTIONS_ID_TOKEN_REQUEST_URL` and optional audience.
 pub fn build_id_token_url(base_url: &str, audience: Option<&str>) -> String {
     match audience.filter(|a| !a.is_empty()) {
@@ -24,6 +27,10 @@ fn url_encode_component(s: &str) -> String {
 }
 
 /// Request an OIDC JWT token from the GitHub Actions runtime (requires `oidc` feature).
+///
+/// Mirrors `@actions/core`'s `OidcClient.getIDToken`: retries transient failures
+/// up to 10 times, sends `User-Agent: actions/oidc-client`, logs the request URL
+/// via `debug`, and automatically registers the returned token with `set_secret`.
 #[cfg(feature = "oidc")]
 pub async fn get_id_token(audience: Option<&str>) -> Result<String> {
     let req_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL")
@@ -44,29 +51,53 @@ pub async fn get_id_token(audience: Option<&str>) -> Result<String> {
         })?;
 
     let url = build_id_token_url(&req_url, audience);
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .bearer_auth(req_token)
-        .send()
-        .await
+    debug(&format!("ID token url is {url}"));
+
+    let client = reqwest::Client::builder()
+        .user_agent("actions/oidc-client")
+        .build()
         .map_err(|e| CoreError::Oidc(e.to_string()))?;
 
-    if !resp.status().is_success() {
-        return Err(CoreError::Oidc(format!(
-            "Failed to get ID token: HTTP {}",
-            resp.status()
-        )));
+    let max_retries = 10u32;
+    let mut last_err = String::new();
+    for attempt in 0..=max_retries {
+        match client.get(&url).bearer_auth(&req_token).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| CoreError::Oidc(e.to_string()))?;
+                let id_token = body
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        CoreError::Oidc(
+                            "Response json body do not have ID Token field".to_string(),
+                        )
+                    })?;
+                set_secret(&id_token);
+                return Ok(id_token);
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                last_err = format!("Failed to get ID token: HTTP {status}");
+                if !status.is_server_error() && status.as_u16() != 429 {
+                    return Err(CoreError::Oidc(last_err));
+                }
+            }
+            Err(e) => {
+                last_err = format!("Failed to get ID token: {e}");
+            }
+        }
+        if attempt < max_retries {
+            let delay_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
     }
 
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| CoreError::Oidc(e.to_string()))?;
-    body.get("value")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| CoreError::Oidc("Response JSON missing string field `value`".to_string()))
+    Err(CoreError::Oidc(last_err))
 }
 
 /// Non-async placeholder error when compiled without `--features oidc`.

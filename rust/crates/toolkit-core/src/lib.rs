@@ -1,8 +1,9 @@
 //! Rust port of `@actions/core`.
 //!
 //! Provides inputs, outputs, env/path/state file commands, legacy stdout
-//! workflow commands, secret masking, `GITHUB_STEP_SUMMARY`, platform details,
-//! path separator helpers, and OIDC token support.
+//! workflow commands, `set_command_echo`, `declare_artifact`, secret masking,
+//! `GITHUB_STEP_SUMMARY`, platform details, path separator helpers, and OIDC
+//! token support.
 
 pub mod command;
 pub mod error;
@@ -12,9 +13,12 @@ pub mod path_utils;
 pub mod platform;
 pub mod summary;
 
+use std::future::Future;
 use std::sync::{Mutex, OnceLock};
 
-pub use command::{issue, issue_command, parse_workflow_command, Command, CommandProperties, ParsedCommand};
+pub use command::{
+    issue, issue_command, parse_workflow_command, Command, CommandProperties, ParsedCommand,
+};
 pub use error::{CoreError, Result};
 pub use file_command::{
     issue_file_command, issue_file_command_to_path, parse_kv_file, parse_kv_str,
@@ -22,7 +26,9 @@ pub use file_command::{
 };
 pub use path_utils::{to_platform_path, to_posix_path, to_win32_path};
 pub use platform::PlatformDetails;
-pub use summary::{Summary, SummaryWriteOptions, TableCell, SUMMARY_ENV_VAR};
+pub use summary::{
+    Summary, SummaryWriteOptions, TableCell, SUMMARY_DOCS_URL, SUMMARY_ENV_VAR,
+};
 
 /// Action exit codes matching `@actions/core`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,27 +67,32 @@ pub struct AnnotationProperties {
 
 impl AnnotationProperties {
     pub fn to_command_properties(&self) -> CommandProperties {
-        let mut props = CommandProperties::new();
-        if let Some(ref v) = self.title {
-            props.insert("title".to_string(), v.clone());
-        }
-        if let Some(ref v) = self.file {
-            props.insert("file".to_string(), v.clone());
-        }
-        if let Some(v) = self.start_line {
-            props.insert("line".to_string(), v.to_string());
-        }
-        if let Some(v) = self.end_line {
-            props.insert("endLine".to_string(), v.to_string());
-        }
-        if let Some(v) = self.start_column {
-            props.insert("col".to_string(), v.to_string());
-        }
-        if let Some(v) = self.end_column {
-            props.insert("endColumn".to_string(), v.to_string());
-        }
-        props
+        to_command_properties(self)
     }
+}
+
+/// Convert `AnnotationProperties` into workflow command properties.
+pub fn to_command_properties(props: &AnnotationProperties) -> CommandProperties {
+    let mut out = CommandProperties::new();
+    if let Some(ref v) = props.title {
+        out.insert("title".to_string(), v.clone());
+    }
+    if let Some(ref v) = props.file {
+        out.insert("file".to_string(), v.clone());
+    }
+    if let Some(v) = props.start_line {
+        out.insert("line".to_string(), v.to_string());
+    }
+    if let Some(v) = props.end_line {
+        out.insert("endLine".to_string(), v.to_string());
+    }
+    if let Some(v) = props.start_column {
+        out.insert("col".to_string(), v.to_string());
+    }
+    if let Some(v) = props.end_column {
+        out.insert("endColumn".to_string(), v.to_string());
+    }
+    out
 }
 
 /// Global registry for secrets registered via `set_secret` / `add-mask`.
@@ -194,6 +205,11 @@ pub fn export_variable(name: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
+/// Export a JSON-serializable value as an environment variable (`to_command_value`).
+pub fn export_variable_value(name: &str, val: &serde_json::Value) -> Result<()> {
+    export_variable(name, &to_command_value(val))
+}
+
 /// Mask a secret value in logs and issue `::add-mask::`.
 pub fn set_secret(secret: &str) {
     if let Ok(mut masks) = global_masks().lock() {
@@ -227,11 +243,22 @@ pub fn set_output(name: &str, value: &str) -> Result<()> {
         let msg = prepare_key_value_message(name, value)?;
         issue_file_command("OUTPUT", &msg)?;
     } else {
+        println!();
         let mut props = CommandProperties::new();
         props.insert("name".to_string(), name.to_string());
         issue_command("set-output", props, value);
     }
     Ok(())
+}
+
+/// Set a JSON-serializable value as a step output (`to_command_value`).
+pub fn set_output_value(name: &str, value: &serde_json::Value) -> Result<()> {
+    set_output(name, &to_command_value(value))
+}
+
+/// Enable or disable echoing of commands into stdout for the rest of the step.
+pub fn set_command_echo(enabled: bool) {
+    issue("echo", if enabled { "on" } else { "off" });
 }
 
 /// Save state for `post` execution (`GITHUB_STATE`).
@@ -247,9 +274,47 @@ pub fn save_state(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Save a JSON-serializable value for `post` execution (`to_command_value`).
+pub fn save_state_value(name: &str, value: &serde_json::Value) -> Result<()> {
+    save_state(name, &to_command_value(value))
+}
+
 /// Retrieve state previously saved via `save_state` (`STATE_<name>`).
 pub fn get_state(name: &str) -> String {
     std::env::var(format!("STATE_{name}")).unwrap_or_default()
+}
+
+/// Declare an artifact produced by the current step (`GITHUB_ARTIFACTS`).
+///
+/// Mirrors `@actions/core`'s `declareArtifact`: trims whitespace, rejects empty
+/// strings, line breaks, and leading `#` comments. If `GITHUB_ARTIFACTS` is not
+/// set, logs a debug message and skips without failing.
+pub fn declare_artifact(artifact: &str) -> Result<()> {
+    let value = artifact.trim();
+    if value.is_empty() {
+        return Err(CoreError::MissingInput("Artifact must not be empty".to_string()));
+    }
+    if value.contains('\r') || value.contains('\n') {
+        return Err(CoreError::Oidc(format!(
+            "Artifact must not contain line breaks: {value:?}"
+        )));
+    }
+    if value.starts_with('#') {
+        return Err(CoreError::Oidc(format!(
+            "Artifact {value:?} would be ignored as a comment. To declare a file whose name starts with '#', prefix the path with 'file://'"
+        )));
+    }
+    if std::env::var("GITHUB_ARTIFACTS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        debug(&format!(
+            "Skipping artifact declaration {value:?}: $GITHUB_ARTIFACTS is not set. Artifact declarations require runner version 2.336.0 or later."
+        ));
+        return Ok(());
+    }
+    issue_file_command("ARTIFACTS", value)
 }
 
 /// Check whether runner debug logging is enabled (`RUNNER_DEBUG=1`).
@@ -268,7 +333,7 @@ pub fn info(message: &str) {
 pub fn notice(message: &str, props: Option<&AnnotationProperties>) {
     issue_command(
         "notice",
-        props.map(AnnotationProperties::to_command_properties).unwrap_or_default(),
+        props.map(to_command_properties).unwrap_or_default(),
         &redact_secrets(message),
     );
 }
@@ -276,7 +341,7 @@ pub fn notice(message: &str, props: Option<&AnnotationProperties>) {
 pub fn warning(message: &str, props: Option<&AnnotationProperties>) {
     issue_command(
         "warning",
-        props.map(AnnotationProperties::to_command_properties).unwrap_or_default(),
+        props.map(to_command_properties).unwrap_or_default(),
         &redact_secrets(message),
     );
 }
@@ -284,7 +349,7 @@ pub fn warning(message: &str, props: Option<&AnnotationProperties>) {
 pub fn error(message: &str, props: Option<&AnnotationProperties>) {
     issue_command(
         "error",
-        props.map(AnnotationProperties::to_command_properties).unwrap_or_default(),
+        props.map(to_command_properties).unwrap_or_default(),
         &redact_secrets(message),
     );
 }
@@ -306,6 +371,17 @@ pub fn end_group() {
 pub fn group<T, F: FnOnce() -> T>(name: &str, f: F) -> T {
     start_group(name);
     let result = f();
+    end_group();
+    result
+}
+
+/// Wrap an async future in a collapsible output group (`::group::` / `::endgroup::`).
+pub async fn group_async<T, F>(name: &str, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    start_group(name);
+    let result = fut.await;
     end_group();
     result
 }
@@ -375,9 +451,33 @@ mod tests {
     fn redacts_registered_secrets() {
         let mut reg = MaskRegistry::default();
         reg.add("top-secret-123");
-        assert_eq!(
-            reg.redact("token=top-secret-123 done"),
-            "token=*** done"
-        );
+        assert_eq!(reg.redact("token=top-secret-123 done"), "token=*** done");
+    }
+
+    #[test]
+    fn declare_artifact_validates_and_writes() {
+        assert!(declare_artifact("   ").is_err());
+        assert!(declare_artifact("a\nb").is_err());
+        assert!(declare_artifact("#comment").is_err());
+
+        std::env::remove_var("GITHUB_ARTIFACTS");
+        assert!(declare_artifact("dist/app.tar.gz").is_ok());
+
+        let dir = std::env::temp_dir().join(format!("toolkit_artifact_decl_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("artifacts.txt");
+        std::fs::write(&file, "").unwrap();
+        std::env::set_var("GITHUB_ARTIFACTS", &file);
+        declare_artifact("  dist/app.tar.gz  ").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "dist/app.tar.gz\n");
+        std::env::remove_var("GITHUB_ARTIFACTS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_command_value_matches_core() {
+        assert_eq!(to_command_value(&serde_json::Value::Null), "");
+        assert_eq!(to_command_value(&serde_json::json!("hi")), "hi");
+        assert_eq!(to_command_value(&serde_json::json!({"a": 1})), r#"{"a":1}"#);
     }
 }
