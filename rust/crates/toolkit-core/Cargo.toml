@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+oidc = ["dep:reqwest", "dep:tokio"]
+
 [dependencies]
 thiserror.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

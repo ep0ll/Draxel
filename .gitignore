@@ -33,3 +33,22 @@ go.work.sum
 # .idea/
 # .vscode/
 bin/
+
+# Rust / Cargo workspaces
+**/target/
+rust/cabi/
+*.rs.bk
+*.pdb
+*.profraw
+*.gcda
+*.gcno
+lcov.info
+.cargo/registry/
+.cargo/git/
+# Note: keep Cargo.lock tracked for binary/application workspaces
+# Cargo.lock
+
+# OS / editor swap files
+.DS_Store
+*.swp
+*.swo

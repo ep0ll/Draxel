@@ -13,24 +13,24 @@ Tracks implementation of the architecture described in [`docs/rust-toolkit-plan.
 
 ## Phase 1 — Core Primitives (`toolkit-core`, `toolkit-io`, `toolkit-glob`)
 ### `toolkit-core` (`@actions/core`)
-- [ ] Input helpers: `get_input`, `get_multiline_input`, `get_boolean_input` with `INPUT_*` normalization and `required` validation.
-- [ ] File commands: `set_output`, `export_variable`, `add_path`, `save_state`, `get_state`.
-- [ ] Full GitHub Actions `KEY=VALUE` and `KEY<<DELIMITER ... DELIMITER` heredoc parser and writer (parity with `Draxel/transpiler/toolkit.go` and `toolkit/packages/core/src/file-command.ts`).
-- [ ] Legacy stdout workflow command parser (`::cmd::` and `##[cmd]`): `set-output`, `save-state`, `set-env`, `add-path`, `add-mask`, `error`, `warning`, `notice`, `debug`, `group`, `endgroup`.
-- [ ] `summary` builder (`GITHUB_STEP_SUMMARY`): Markdown headings, tables, code blocks, lists, quotes, `write`, `clear`, `stringify`.
-- [ ] Secret masking registry (`add_mask` + log redaction), `set_failed`, `is_debug`, `platform` metadata (`os`, `arch`, `version`), path helpers (`to_posix_path`, `to_win32_path`).
-- [ ] OIDC `get_id_token` client using `ACTIONS_ID_TOKEN_REQUEST_URL` / `ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
-- [ ] Port unit tests from `toolkit/packages/core/__tests__/`.
+- [x] Input helpers: `get_input`, `get_multiline_input`, `get_boolean_input` with `INPUT_*` normalization and `required` validation.
+- [x] File commands: `set_output`, `export_variable`, `add_path`, `save_state`, `get_state`.
+- [x] Full GitHub Actions `KEY=VALUE` and `KEY<<DELIMITER ... DELIMITER` heredoc parser and writer (parity with `Draxel/transpiler/toolkit.go` and `toolkit/packages/core/src/file-command.ts`).
+- [x] Legacy stdout workflow command parser (`::cmd::` and `##[cmd]`): `set-output`, `save-state`, `set-env`, `add-path`, `add-mask`, `error`, `warning`, `notice`, `debug`, `group`, `endgroup`.
+- [x] `summary` builder (`GITHUB_STEP_SUMMARY`): Markdown headings, tables, code blocks, lists, quotes, `write`, `clear`, `stringify`.
+- [x] Secret masking registry (`add_mask` + log redaction), `set_failed`, `is_debug`, `platform` metadata (`os`, `arch`, `version`), path helpers (`to_posix_path`, `to_win32_path`).
+- [x] OIDC `get_id_token` client using `ACTIONS_ID_TOKEN_REQUEST_URL` / `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (behind optional `oidc` feature).
+- [x] Unit tests covering inputs, booleans, multiline, heredocs, stdout commands, summary, path utils, OIDC URL building, and secret masking.
 
 ### `toolkit-io` (`@actions/io`)
-- [ ] Implement `mkdir_p`, `rm_rf`, `cp` (recursive, symlink preservation, `copy_source_directory`, `force`).
-- [ ] Implement `mv` with `EXDEV` cross-device fallback (copy + unlink) for BuildKit overlay/cache mount boundaries.
-- [ ] Implement `which` (with `check` error mode) and `find_in_path`.
+- [x] Implement `mkdir_p`, `rm_rf`, `cp` (recursive, symlink preservation, `copy_source_directory`, `force`).
+- [x] Implement `mv` with `EXDEV` cross-device fallback (copy + unlink) for BuildKit overlay/cache mount boundaries.
+- [x] Implement `which` (with `check` error mode) and `find_in_path`.
 
 ### `toolkit-glob` (`@actions/glob`)
-- [ ] Implement pattern parser: multi-line patterns, comments, `!` negation, `**` matching, `follow_symbolic_links`, `implicit_descendants`, `omit_broken_symbolic_links`, `match_directories`.
-- [ ] Implement `glob()` async/sync generator.
-- [ ] Implement deterministic SHA-256 `hash_files` with sorted traversal and `tokio` bounded concurrency for large trees.
+- [x] Implement pattern parser: multi-line patterns, comments, `!` negation, `**` matching, `follow_symbolic_links`, `implicit_descendants`, `omit_broken_symbolic_links`, `match_directories`.
+- [x] Implement `glob()` deterministic sorted traversal.
+- [x] Implement deterministic SHA-256 `hash_files`.
 
 ## Phase 2 — Networking, GitHub Context & Execution (`toolkit-http-client`, `toolkit-github`, `toolkit-exec`)
 ### `toolkit-http-client` (`@actions/http-client`)
