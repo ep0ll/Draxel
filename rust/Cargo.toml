@@ -4,6 +4,7 @@ members = [
     "crates/toolkit-core",
     "crates/toolkit-io",
     "crates/toolkit-glob",
+    "crates/toolkit-http-client",
     "crates/toolkit-buildkit",
 ]
 
@@ -46,4 +47,5 @@ gateway-container = { path = "../../lumet-rs/crates/gateway-container" }
 toolkit-core = { path = "crates/toolkit-core" }
 toolkit-io = { path = "crates/toolkit-io" }
 toolkit-glob = { path = "crates/toolkit-glob" }
+toolkit-http-client = { path = "crates/toolkit-http-client" }
 toolkit-buildkit = { path = "crates/toolkit-buildkit" }
