@@ -1,0 +1,103 @@
+# Draxel Rust Toolkit Port — Detailed Todo List
+
+Tracks implementation of the architecture described in [`docs/rust-toolkit-plan.md`](rust-toolkit-plan.md).
+
+## Phase 0 — Workspace & Toolchain Setup
+- [ ] Decide workspace location (`Draxel/rust/` vs. sibling `actions-toolkit-rs` repo) and initialize Cargo workspace with `resolver = "2"`.
+- [ ] Pin shared workspace dependencies (`tokio`, `serde`, `serde_json`, `sha2`, `hex`, `thiserror`, `tracing`, `semver`, `globset`, `reqwest`, `fs2`, `tar`, `flate2`, `zip`).
+- [ ] Wire path dependencies to `lumet-rs` crates (`llb`, `solver`, `apicaps`, `sourcepolicy`, `sourceresolver`, `imagemetaresolver`, `gateway-client`, `gateway-container`).
+- [ ] Confirm `lumet-rs` `scripts/build-cabi.sh` builds unified `target/cabi/libllb_bundle.{dylib,so}` on macOS and Linux.
+- [ ] Define Cargo feature flags: `lumet-cabi`, `buildkit-llb`, `v8-runtime`, `attest-sigstore`.
+- [ ] Add `Makefile` targets and `.cargo/config.toml` / docs for `LUMET_CABI_DIR` and `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`.
+- [ ] Create test harness: offline LLB protobuf assertions (`Definition`) + optional Lima BuildKit E2E smoke test target.
+
+## Phase 1 — Core Primitives (`toolkit-core`, `toolkit-io`, `toolkit-glob`)
+### `toolkit-core` (`@actions/core`)
+- [ ] Input helpers: `get_input`, `get_multiline_input`, `get_boolean_input` with `INPUT_*` normalization and `required` validation.
+- [ ] File commands: `set_output`, `export_variable`, `add_path`, `save_state`, `get_state`.
+- [ ] Full GitHub Actions `KEY=VALUE` and `KEY<<DELIMITER ... DELIMITER` heredoc parser and writer (parity with `Draxel/transpiler/toolkit.go` and `toolkit/packages/core/src/file-command.ts`).
+- [ ] Legacy stdout workflow command parser (`::cmd::` and `##[cmd]`): `set-output`, `save-state`, `set-env`, `add-path`, `add-mask`, `error`, `warning`, `notice`, `debug`, `group`, `endgroup`.
+- [ ] `summary` builder (`GITHUB_STEP_SUMMARY`): Markdown headings, tables, code blocks, lists, quotes, `write`, `clear`, `stringify`.
+- [ ] Secret masking registry (`add_mask` + log redaction), `set_failed`, `is_debug`, `platform` metadata (`os`, `arch`, `version`), path helpers (`to_posix_path`, `to_win32_path`).
+- [ ] OIDC `get_id_token` client using `ACTIONS_ID_TOKEN_REQUEST_URL` / `ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
+- [ ] Port unit tests from `toolkit/packages/core/__tests__/`.
+
+### `toolkit-io` (`@actions/io`)
+- [ ] Implement `mkdir_p`, `rm_rf`, `cp` (recursive, symlink preservation, `copy_source_directory`, `force`).
+- [ ] Implement `mv` with `EXDEV` cross-device fallback (copy + unlink) for BuildKit overlay/cache mount boundaries.
+- [ ] Implement `which` (with `check` error mode) and `find_in_path`.
+
+### `toolkit-glob` (`@actions/glob`)
+- [ ] Implement pattern parser: multi-line patterns, comments, `!` negation, `**` matching, `follow_symbolic_links`, `implicit_descendants`, `omit_broken_symbolic_links`, `match_directories`.
+- [ ] Implement `glob()` async/sync generator.
+- [ ] Implement deterministic SHA-256 `hash_files` with sorted traversal and `tokio` bounded concurrency for large trees.
+
+## Phase 2 — Networking, GitHub Context & Execution (`toolkit-http-client`, `toolkit-github`, `toolkit-exec`)
+### `toolkit-http-client` (`@actions/http-client`)
+- [ ] Implement async client on `reqwest` (`get`, `post`, `put`, `patch`, `del`, `head`, `get_json`, `post_json`).
+- [ ] Add retry/exponential backoff, redirect handling, timeout config, and proxy env support (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`).
+- [ ] Implement credential handlers: `BearerCredentialHandler`, `BasicCredentialHandler`, `PersonalAccessTokenCredentialHandler`.
+
+### `toolkit-github` (`@actions/github`)
+- [ ] Hydrate `Context` from `GITHUB_*` env vars and `GITHUB_EVENT_PATH` JSON (`repo`, `issue`, `payload`, `event_name`, `sha`, `ref`, `workflow`, `action`, `actor`, `job`, `run_number`, `run_id`, `api_url`, `server_url`, `graphql_url`).
+- [ ] Implement lightweight REST/GraphQL client wrapper (`get_octokit` equivalent) built on `toolkit-http-client`.
+
+### `toolkit-exec` (`@actions/exec`)
+- [ ] Implement `ExecOptions` & `ExecListeners` (`stdout`, `stderr`, `stdline`, `errline`, `debug`), `cwd`, `env`, `ignore_return_code`, `silent`, `fail_on_std_err`, `input`.
+- [ ] Implement `LocalExecRunner` using `tokio::process::Command` and `get_exec_output`.
+- [ ] Implement `ToolRunner` argument quoting/escaping parity.
+- [ ] Port unit tests from `toolkit/packages/{http-client,github,exec}/__tests__/`.
+
+## Phase 3 — BuildKit LLB Integration Layer (`toolkit-buildkit`)
+- [ ] Build `StepExecBuilder` wrapping `lumet-rs` `llb::State::run` (`args`, env precedence, `working-directory`, `shell`, `valid_exit_codes`, `readonly_root_fs`, `tmpfs`, `ulimit`, `proxy_env`, `progress_group`, `with_custom_name`).
+- [ ] Build `CacheMountSpec` wrapping `llb::add_mount` + `llb::as_persistent_cache_dir` (`CacheSharing::{Shared, Private, Locked}`, `source_path`, `content_cache`).
+- [ ] Build `SecretMountSpec` (`secret_id`, `secret_as_env_name`, `secret_optional`, `secret_file_opt`) and `SshMountSpec` (`add_ssh_socket`).
+- [ ] Build `NeedsDepMounts` exposing upstream job `llb::State` outputs read-only at `/.draxel/needs/<job_id>/` (zero `llb::Merge` conflicts across mixed base images).
+- [ ] Port `InferToolkitOps` from `Draxel/transpiler/toolkit.go` to detect `@actions/core`, `@actions/cache`, `@actions/artifact`, and `@actions/tool-cache` from `action.yml` + JS bytes.
+- [ ] Build `GatewayProbe` mirroring `Draxel/frontend/toolkit_gateway.go` via `lumet-rs` `gateway-client` (`Container::{start, release}`, `ContainerProcess::wait`, `read_file`, `read_dir`, `stat_file`).
+- [ ] Implement `CacheConcurrencyPolicy`: atomic file writes, advisory file locking (`flock`), bounded `tokio::sync::Semaphore` limits, and lock-contention retry/backoff.
+- [ ] Add unit tests verifying deterministic `Definition` protobuf output and parallel branch independence.
+
+## Phase 4 — BuildKit-Native Cache, Tool-Cache & Artifacts (`toolkit-cache`, `toolkit-tool-cache`, `toolkit-artifact`)
+### `toolkit-cache` (`@actions/cache`)
+- [ ] Define `CacheProvider` trait (`save_cache`, `restore_cache`, `is_feature_available`).
+- [ ] Implement `BuildKitCacheProvider` targeting `/.draxel/cache` (`draxel-toolkit-cache-<sha256_12>`).
+- [ ] Implement SHA-256 16-hex key directories, `manifest.json`, atomic `.index.json` updates under `flock`, exact-match lookup, and newest-prefix `restore_keys` fallback.
+- [ ] Preserve symlinks, permissions, and missing-path tolerance.
+- [ ] Port error types (`ValidationError`, `ReserveCacheError`, `CacheWriteDeniedError`, `CacheReadDeniedError`, `FinalizeCacheError`).
+- [ ] Add optional cache-size / LRU pruning for local persistent mounts.
+- [ ] Write concurrency stress tests simulating parallel matrix legs saving/restoring overlapping keys.
+
+### `toolkit-tool-cache` (`@actions/tool-cache`)
+- [ ] Implement `download_tool` using `toolkit-http-client` + exponential backoff `retry_helper`.
+- [ ] Implement archive extractors (`extract_tar`, `extract_zip`, `extract_xar`, `extract_7z`).
+- [ ] Implement `cache_dir`, `cache_file`, `find`, `find_all_versions` under `RUNNER_TOOL_CACHE` (`/.draxel/tool-cache`) with `semver` resolution.
+- [ ] Add per-entry lockfiles so parallel matrix jobs downloading the same `(tool, version, arch)` do not collide.
+- [ ] Port `find_from_manifest` / `get_manifest_from_repo` from `toolkit/packages/tool-cache/src/manifest.ts`.
+
+### `toolkit-artifact` (`@actions/artifact`)
+- [ ] Define `ArtifactClient` trait (`upload_artifact`, `download_artifact`, `list_artifacts`, `get_artifact`, `delete_artifact`).
+- [ ] Implement `BuildKitArtifactClient` reading local `<tmp>/draxel_artifacts` and upstream read-only `/.draxel/needs/*/tmp/draxel_artifacts`.
+- [ ] Implement artifact name sanitization, relative directory tree preservation, streaming SHA-256 digest calculation, and `expected_hash` `digest_mismatch` checks.
+- [ ] Add unit + cross-job mount integration tests.
+
+## Phase 5 — Attestations (`toolkit-attest`)
+- [ ] Define in-toto statement, SLSA provenance predicate, and artifact metadata structs (`name`, `sha256` digest).
+- [ ] Implement `build_intoto_statement`, `build_provenance_predicate`, and local JSON bundle writer.
+- [ ] Add optional `attest-sigstore` feature stubs wired to `toolkit-http-client` and `toolkit-core` OIDC tokens.
+
+## Phase 6 — Optional `rusty_v8` Action Host (`toolkit-v8`)
+- [ ] Add `v8` (`rusty_v8`) dependency behind `v8-runtime` feature, defaulting to prebuilt archives (`RUSTY_V8_MIRROR`).
+- [ ] Build isolate pool supporting `v8_enable_multi_cage` (parallel isolates across threads) and `v8_enable_sandbox` (memory cages for untrusted actions).
+- [ ] Expose native Rust host callbacks inside V8 contexts for `@actions/core`, `@actions/cache`, `@actions/artifact`, `@actions/tool-cache`, `@actions/exec`, `@actions/io`, `@actions/glob`, and `@actions/http-client`.
+- [ ] Implement minimal Node compatibility layer (`process.env`, `process.argv`, `process.cwd`, `fs`, `path`, `crypto`, `module` interception).
+- [ ] Support `pre` → `main` → `post` action lifecycle with `STATE_*` propagation from `GITHUB_STATE`.
+- [ ] Implement optional loopback Twirp/HTTP adapter (`ACTIONS_CACHE_URL` / `ACTIONS_RESULTS_URL`) for bundled/minified JS actions that bypass `require(...)` interception.
+- [ ] Define automatic fallback to container Node execution inside BuildKit `ExecOp` for actions requiring native C++ Node addons.
+
+## Phase 7 — Integration, Parity & Performance Validation
+- [ ] Add Rust integration tests reproducing `Draxel/examples/` (`ci.yml`, `full.yml`, `artifacts_and_outputs.yml`, `reusable.yml`).
+- [ ] Verify parallel execution of independent jobs & matrix legs across mixed base images (`alpine`, `busybox`, `ubuntu`) with zero `llb::Merge` conflicts.
+- [ ] Benchmark cold vs. warm BuildKit cache reuse (`--export-cache` / `--import-cache`), matrix cache contention, and `rusty_v8` startup vs. container Node startup.
+- [ ] Verify error semantics, heredoc/stdout workflow commands, and digest mismatch behavior against `@actions/toolkit` Jest test fixtures.
+- [ ] Update `docs/roadmap.md` and `docs/syntax-matrix.md` as phases complete.
