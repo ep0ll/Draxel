@@ -1,8 +1,10 @@
 //! Rust port of `@actions/glob`.
 //!
 //! Provides multi-line pattern globbing (with comments, `!` negation, `**`,
-//! and symlink controls) plus deterministic SHA-256 `hash_files`.
+//! implicit descendants, search paths, and symlink controls) plus deterministic
+//! SHA-256 `hash_files` with workspace root checks and `exclude` patterns.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -50,16 +52,22 @@ impl Default for GlobOptions {
     }
 }
 
-/// Options for `hash_files`.
-#[derive(Clone, Copy, Debug)]
+/// Options for `hash_files`, matching `@actions/glob` `HashFileOptions`.
+#[derive(Clone, Debug)]
 pub struct HashFilesOptions {
     pub follow_symbolic_links: bool,
+    pub allow_files_outside_workspace: bool,
+    pub exclude: Vec<String>,
+    pub roots: Option<Vec<PathBuf>>,
 }
 
 impl Default for HashFilesOptions {
     fn default() -> Self {
         Self {
-            follow_symbolic_links: false,
+            follow_symbolic_links: true,
+            allow_files_outside_workspace: false,
+            exclude: Vec::new(),
+            roots: None,
         }
     }
 }
@@ -75,6 +83,7 @@ struct CompiledPattern {
 pub struct Globber {
     base_dir: PathBuf,
     patterns: Vec<CompiledPattern>,
+    search_paths: Vec<PathBuf>,
     options: GlobOptions,
 }
 
@@ -92,6 +101,7 @@ pub fn create_in(
 ) -> Result<Globber> {
     let base_dir = base_dir.into();
     let mut compiled = Vec::new();
+    let mut raw_search_paths = Vec::new();
 
     for raw_line in patterns.lines() {
         let trimmed = raw_line.trim();
@@ -108,23 +118,21 @@ pub fn create_in(
         let normalized = pat_str.replace('\\', "/");
         let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
 
-        let matcher = GlobBuilder::new(normalized)
-            .literal_separator(false)
-            .build()
-            .map_err(|source| GlobError::InvalidPattern {
-                pattern: pat_str.to_string(),
-                source,
-            })?
-            .compile_matcher();
+        if !negated {
+            raw_search_paths.push(extract_search_path(&base_dir, normalized));
+        }
 
+        let matcher = build_glob(normalized, pat_str)?;
         compiled.push(CompiledPattern { negated, matcher });
 
-        if options.implicit_descendants && !negated && !normalized.ends_with("/**") {
+        let trailing_sep = normalized.ends_with('/');
+        let ends_with_globstar = normalized == "**" || normalized.ends_with("/**");
+        if options.implicit_descendants && (trailing_sep || !ends_with_globstar) {
             let desc = format!("{}/**", normalized.trim_end_matches('/'));
-            if let Ok(desc_glob) = GlobBuilder::new(&desc).literal_separator(false).build() {
+            if let Ok(desc_matcher) = build_glob(&desc, &desc) {
                 compiled.push(CompiledPattern {
-                    negated: false,
-                    matcher: desc_glob.compile_matcher(),
+                    negated,
+                    matcher: desc_matcher,
                 });
             }
         }
@@ -133,11 +141,61 @@ pub fn create_in(
     Ok(Globber {
         base_dir,
         patterns: compiled,
+        search_paths: dedupe_search_paths(raw_search_paths),
         options,
     })
 }
 
+fn build_glob(pattern: &str, display_pattern: &str) -> Result<GlobMatcher> {
+    Ok(GlobBuilder::new(pattern)
+        .literal_separator(false)
+        .case_insensitive(cfg!(windows))
+        .build()
+        .map_err(|source| GlobError::InvalidPattern {
+            pattern: display_pattern.to_string(),
+            source,
+        })?
+        .compile_matcher())
+}
+
+fn extract_search_path(base_dir: &Path, normalized_pattern: &str) -> PathBuf {
+    let mut prefix = Vec::new();
+    for seg in normalized_pattern.split('/') {
+        if seg.is_empty() || seg.contains(['*', '?', '[', ']']) {
+            break;
+        }
+        prefix.push(seg);
+    }
+    let rel = prefix.join("/");
+    if rel.is_empty() {
+        base_dir.to_path_buf()
+    } else if Path::new(normalized_pattern).has_root() {
+        PathBuf::from(format!("/{rel}"))
+    } else {
+        base_dir.join(rel)
+    }
+}
+
+fn dedupe_search_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    paths.dedup();
+    let mut result: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if result.iter().any(|existing| path.starts_with(existing)) {
+            continue;
+        }
+        result.push(path);
+    }
+    result
+}
+
 impl Globber {
+    /// Returns the static search path preceding the first glob segment from each
+    /// positive pattern, with duplicates and descendants filtered out.
+    pub fn get_search_paths(&self) -> Vec<PathBuf> {
+        self.search_paths.clone()
+    }
+
     /// Collect all matching paths in deterministic sorted order.
     pub fn glob(&self) -> Result<Vec<PathBuf>> {
         if self.patterns.is_empty() {
@@ -199,8 +257,48 @@ fn is_hidden(rel: &Path) -> bool {
     rel.components().any(|c| {
         c.as_os_str()
             .to_str()
-            .map(|s| s.starts_with('.') && s != "." && s != "..")
-            .unwrap_or(false)
+            .is_some_and(|s| s.starts_with('.') && s != "." && s != "..")
+    })
+}
+
+fn is_in_resolved_roots(resolved_file: &Path, resolved_roots: &[PathBuf]) -> bool {
+    resolved_roots.iter().any(|root| resolved_file.starts_with(root))
+}
+
+fn build_exclude_matchers(patterns: &[String]) -> Result<Vec<(GlobMatcher, GlobMatcher)>> {
+    let mut out = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let normalized = pattern.replace('\\', "/");
+        let is_basename = !normalized.contains('/');
+        let abs_matcher = build_glob(&normalized, pattern)?;
+        let rel_pattern = if is_basename {
+            format!("**/{normalized}")
+        } else {
+            normalized
+        };
+        let rel_matcher = build_glob(&rel_pattern, pattern)?;
+        out.push((abs_matcher, rel_matcher));
+    }
+    Ok(out)
+}
+
+fn is_excluded(
+    resolved_file: &Path,
+    exclude_matchers: &[(GlobMatcher, GlobMatcher)],
+    roots_for_relative_match: &[PathBuf],
+) -> bool {
+    if exclude_matchers.is_empty() {
+        return false;
+    }
+    let abs_str = resolved_file.to_string_lossy().replace('\\', "/");
+    let rel_strs: Vec<String> = roots_for_relative_match
+        .iter()
+        .filter_map(|root| resolved_file.strip_prefix(root).ok())
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .collect();
+
+    exclude_matchers.iter().any(|(abs_m, rel_m)| {
+        abs_m.is_match(&abs_str) || rel_strs.iter().any(|rel| rel_m.is_match(rel))
     })
 }
 
@@ -212,9 +310,42 @@ pub fn hash_files(
     current_directory: impl AsRef<Path>,
     options: HashFilesOptions,
 ) -> Result<String> {
+    let workspace = current_directory.as_ref();
+    let resolved_workspace = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let exclude_matchers = build_exclude_matchers(&options.exclude)?;
+
+    let mut resolved_roots_set = BTreeSet::new();
+    let candidate_roots = options
+        .roots
+        .unwrap_or_else(|| vec![resolved_workspace.clone()]);
+
+    for root in candidate_roots {
+        let Ok(resolved_root) = fs::canonicalize(&root) else {
+            continue;
+        };
+        if !options.allow_files_outside_workspace
+            && !is_in_resolved_roots(&resolved_root, std::slice::from_ref(&resolved_workspace))
+        {
+            continue;
+        }
+        resolved_roots_set.insert(resolved_root);
+    }
+
+    let resolved_roots: Vec<PathBuf> = resolved_roots_set.into_iter().collect();
+    if resolved_roots.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut roots_for_rel = vec![resolved_workspace];
+    for r in &resolved_roots {
+        if !roots_for_rel.contains(r) {
+            roots_for_rel.push(r.clone());
+        }
+    }
+
     let globber = create_in(
         patterns,
-        current_directory.as_ref(),
+        workspace,
         GlobOptions {
             follow_symbolic_links: options.follow_symbolic_links,
             implicit_descendants: false,
@@ -226,18 +357,29 @@ pub fn hash_files(
 
     let mut files = globber.glob()?;
     files.sort();
-    files.retain(|p| p.is_file());
-
-    if files.is_empty() {
-        return Ok(String::new());
-    }
 
     let mut overall = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut has_match = false;
 
     for file_path in files {
+        let Ok(resolved_file) = fs::canonicalize(&file_path) else {
+            continue;
+        };
+        if is_excluded(&resolved_file, &exclude_matchers, &roots_for_rel) {
+            continue;
+        }
+        if !options.allow_files_outside_workspace
+            && !is_in_resolved_roots(&resolved_file, &resolved_roots)
+        {
+            continue;
+        }
+        if !resolved_file.is_file() {
+            continue;
+        }
+
         let mut file_hasher = Sha256::new();
-        let mut file = fs::File::open(&file_path)?;
+        let mut file = fs::File::open(&resolved_file)?;
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
@@ -246,9 +388,14 @@ pub fn hash_files(
             file_hasher.update(&buf[..n]);
         }
         overall.update(file_hasher.finalize());
+        has_match = true;
     }
 
-    Ok(hex::encode(overall.finalize()))
+    if has_match {
+        Ok(hex::encode(overall.finalize()))
+    } else {
+        Ok(String::new())
+    }
 }
 
 #[cfg(test)]
@@ -263,15 +410,16 @@ mod tests {
     }
 
     #[test]
-    fn matches_include_negation_and_comments() {
+    fn matches_include_negation_comments_and_search_paths() {
         let root = temp_root("negation");
         fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
         fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
         fs::write(root.join("src/b.rs"), "fn b() {}").unwrap();
-        fs::write(root.join("src/ignore.txt"), "nope").unwrap();
+        fs::write(root.join("node_modules/pkg/x.js"), "ignored").unwrap();
 
         let globber = create_in(
-            "# match rust files except b\nsrc/**/*.rs\n!src/b.rs",
+            "# match rust files except b and node_modules\n**/*.rs\nsrc/*\n!src/b.rs\n!node_modules",
             &root,
             GlobOptions {
                 match_directories: false,
@@ -279,6 +427,9 @@ mod tests {
             },
         )
         .unwrap();
+
+        // Deduplicated search paths: root covers root/src.
+        assert_eq!(globber.get_search_paths(), vec![root.clone()]);
 
         let matched = globber.glob().unwrap();
         assert_eq!(matched.len(), 1);
@@ -288,15 +439,30 @@ mod tests {
     }
 
     #[test]
-    fn hashes_files_deterministically_and_returns_empty_on_no_match() {
+    fn hashes_files_deterministically_with_excludes() {
         let root = temp_root("hash");
         fs::write(root.join("a.lock"), "alpha").unwrap();
         fs::write(root.join("b.lock"), "beta").unwrap();
+        fs::write(root.join("skip.lock"), "ignored").unwrap();
 
-        let h1 = hash_files("*.lock", &root, HashFilesOptions::default()).unwrap();
-        let h2 = hash_files("*.lock", &root, HashFilesOptions::default()).unwrap();
-        assert_eq!(h1, h2);
-        assert_eq!(h1.len(), 64);
+        let h_all = hash_files("*.lock", &root, HashFilesOptions::default()).unwrap();
+        let h_excl = hash_files(
+            "*.lock",
+            &root,
+            HashFilesOptions {
+                exclude: vec!["skip.lock".to_string()],
+                ..HashFilesOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(h_all.len(), 64);
+        assert_eq!(h_excl.len(), 64);
+        assert_ne!(h_all, h_excl);
+
+        // Removing excluded file produces the same hash as excluding it.
+        fs::remove_file(root.join("skip.lock")).unwrap();
+        let h_after_rm = hash_files("*.lock", &root, HashFilesOptions::default()).unwrap();
+        assert_eq!(h_excl, h_after_rm);
 
         let empty = hash_files("*.missing", &root, HashFilesOptions::default()).unwrap();
         assert_eq!(empty, "");
