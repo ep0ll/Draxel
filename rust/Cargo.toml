@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/toolkit-core",
+    "crates/toolkit-io",
+    "crates/toolkit-glob",
+    "crates/toolkit-buildkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+tracing = "0.1"
+semver = "1"
+globset = "0.4"
+walkdir = "2"
+regex = "1"
+fs2 = "0.4"
+tar = "0.4"
+flate2 = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+prost = "0.14"
+
+# Local lumet-rs workspace crates (sibling repository at ../../lumet-rs)
+apicaps = { path = "../../lumet-rs/crates/apicaps" }
+sourcepolicy = { path = "../../lumet-rs/crates/sourcepolicy" }
+solver = { path = "../../lumet-rs/crates/solver" }
+llb = { path = "../../lumet-rs/crates/llb" }
+llbbuild = { path = "../../lumet-rs/crates/llbbuild" }
+sourceresolver = { path = "../../lumet-rs/crates/sourceresolver" }
+imagemetaresolver = { path = "../../lumet-rs/crates/imagemetaresolver" }
+gateway-client = { path = "../../lumet-rs/crates/gateway-client" }
+gateway-container = { path = "../../lumet-rs/crates/gateway-container" }
+
+# Internal workspace crates
+toolkit-core = { path = "crates/toolkit-core" }
+toolkit-io = { path = "crates/toolkit-io" }
+toolkit-glob = { path = "crates/toolkit-glob" }
+toolkit-buildkit = { path = "crates/toolkit-buildkit" }

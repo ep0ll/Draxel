@@ -3,12 +3,12 @@
 Tracks implementation of the architecture described in [`docs/rust-toolkit-plan.md`](rust-toolkit-plan.md).
 
 ## Phase 0 — Workspace & Toolchain Setup
-- [ ] Decide workspace location (`Draxel/rust/` vs. sibling `actions-toolkit-rs` repo) and initialize Cargo workspace with `resolver = "2"`.
-- [ ] Pin shared workspace dependencies (`tokio`, `serde`, `serde_json`, `sha2`, `hex`, `thiserror`, `tracing`, `semver`, `globset`, `reqwest`, `fs2`, `tar`, `flate2`, `zip`).
-- [ ] Wire path dependencies to `lumet-rs` crates (`llb`, `solver`, `apicaps`, `sourcepolicy`, `sourceresolver`, `imagemetaresolver`, `gateway-client`, `gateway-container`).
-- [ ] Confirm `lumet-rs` `scripts/build-cabi.sh` builds unified `target/cabi/libllb_bundle.{dylib,so}` on macOS and Linux.
-- [ ] Define Cargo feature flags: `lumet-cabi`, `buildkit-llb`, `v8-runtime`, `attest-sigstore`.
-- [ ] Add `Makefile` targets and `.cargo/config.toml` / docs for `LUMET_CABI_DIR` and `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`.
+- [x] Decide workspace location (`Draxel/rust/` vs. sibling `actions-toolkit-rs` repo) and initialize Cargo workspace with `resolver = "2"`. (`Draxel/rust/`)
+- [x] Pin shared workspace dependencies (`tokio`, `serde`, `serde_json`, `sha2`, `hex`, `thiserror`, `tracing`, `semver`, `globset`, `reqwest`, `fs2`, `tar`, `flate2`, `zip`).
+- [x] Wire path dependencies to `lumet-rs` crates (`llb`, `solver`, `apicaps`, `sourcepolicy`, `sourceresolver`, `imagemetaresolver`, `gateway-client`, `gateway-container`).
+- [ ] Confirm `lumet-rs` `scripts/build-cabi.sh` builds unified `target/cabi/libllb_bundle.{dylib,so}` on macOS and Linux. (`cargo` not found on default shell PATH; `lumet-rs/target/cabi` not yet built.)
+- [x] Define Cargo feature flags: `lumet-cabi`, `buildkit-llb`, `v8-runtime`, `attest-sigstore`. (`v8-runtime` / `attest-sigstore` documented for Phases 5–6.)
+- [x] Add `Makefile` targets and `.cargo/config.toml` / docs for `LUMET_CABI_DIR` and `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`.
 - [ ] Create test harness: offline LLB protobuf assertions (`Definition`) + optional Lima BuildKit E2E smoke test target.
 
 ## Phase 1 — Core Primitives (`toolkit-core`, `toolkit-io`, `toolkit-glob`)

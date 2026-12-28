@@ -1,0 +1,4 @@
+# Default environment settings for building with lumet-rs's unified C ABI.
+# Run `make cabi` first to build `../../lumet-rs/target/cabi/libllb_bundle.{dylib,so}`.
+[env]
+LUMET_CABI_DIR = { value = "../../lumet-rs/target/cabi", relative = true }
