@@ -34,29 +34,29 @@ Tracks implementation of the architecture described in [`docs/rust-toolkit-plan.
 
 ## Phase 2 — Networking, GitHub Context & Execution (`toolkit-http-client`, `toolkit-github`, `toolkit-exec`)
 ### `toolkit-http-client` (`@actions/http-client`)
-- [ ] Implement async client on `reqwest` (`get`, `post`, `put`, `patch`, `del`, `head`, `get_json`, `post_json`).
-- [ ] Add retry/exponential backoff, redirect handling, timeout config, and proxy env support (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`).
-- [ ] Implement credential handlers: `BearerCredentialHandler`, `BasicCredentialHandler`, `PersonalAccessTokenCredentialHandler`.
+- [x] Implement async client on `reqwest` (`get`, `post`, `put`, `patch`, `del`, `head`, `get_json`, `post_json`, `put_json`, `patch_json`).
+- [x] Add retry/exponential backoff, redirect handling (with HTTPS→HTTP downgrade guard), timeout config, and proxy env support (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`).
+- [x] Implement credential handlers: `BearerCredentialHandler`, `BasicCredentialHandler`, `PersonalAccessTokenCredentialHandler`.
 
 ### `toolkit-github` (`@actions/github`)
-- [ ] Hydrate `Context` from `GITHUB_*` env vars and `GITHUB_EVENT_PATH` JSON (`repo`, `issue`, `payload`, `event_name`, `sha`, `ref`, `workflow`, `action`, `actor`, `job`, `run_number`, `run_id`, `api_url`, `server_url`, `graphql_url`).
-- [ ] Implement lightweight REST/GraphQL client wrapper (`get_octokit` equivalent) built on `toolkit-http-client`.
+- [x] Hydrate `Context` from `GITHUB_*` env vars and `GITHUB_EVENT_PATH` JSON (`repo`, `issue`, `payload`, `event_name`, `sha`, `ref`, `workflow`, `action`, `actor`, `job`, `run_number`, `run_id`, `api_url`, `server_url`, `graphql_url`).
+- [x] Implement lightweight REST/GraphQL client wrapper (`get_octokit` equivalent) built on `toolkit-http-client`.
 
 ### `toolkit-exec` (`@actions/exec`)
-- [ ] Implement `ExecOptions` & `ExecListeners` (`stdout`, `stderr`, `stdline`, `errline`, `debug`), `cwd`, `env`, `ignore_return_code`, `silent`, `fail_on_std_err`, `input`.
-- [ ] Implement `LocalExecRunner` using `tokio::process::Command` and `get_exec_output`.
-- [ ] Implement `ToolRunner` argument quoting/escaping parity.
-- [ ] Port unit tests from `toolkit/packages/{http-client,github,exec}/__tests__/`.
+- [x] Implement `ExecOptions` & `ExecListeners` (`stdout`, `stderr`, `stdline`, `errline`, `debug`), `cwd`, `env`, `ignore_return_code`, `silent`, `fail_on_std_err`, `input`.
+- [x] Implement `ToolRunner` using `tokio::process::Command` and `get_exec_output`.
+- [x] Implement `arg_string_to_array` quoting/escaping parity.
+- [ ] Run Phase 2 test suite (`cargo test -p toolkit-glob -p toolkit-http-client -p toolkit-exec -p toolkit-github --all-targets`) and port additional Jest edge-case fixtures if needed.
 
 ## Phase 3 — BuildKit LLB Integration Layer (`toolkit-buildkit`)
 - [ ] Build `StepExecBuilder` wrapping `lumet-rs` `llb::State::run` (`args`, env precedence, `working-directory`, `shell`, `valid_exit_codes`, `readonly_root_fs`, `tmpfs`, `ulimit`, `proxy_env`, `progress_group`, `with_custom_name`).
-- [ ] Build `CacheMountSpec` wrapping `llb::add_mount` + `llb::as_persistent_cache_dir` (`CacheSharing::{Shared, Private, Locked}`, `source_path`, `content_cache`).
-- [ ] Build `SecretMountSpec` (`secret_id`, `secret_as_env_name`, `secret_optional`, `secret_file_opt`) and `SshMountSpec` (`add_ssh_socket`).
-- [ ] Build `NeedsDepMounts` exposing upstream job `llb::State` outputs read-only at `/.draxel/needs/<job_id>/` (zero `llb::Merge` conflicts across mixed base images).
-- [ ] Port `InferToolkitOps` from `Draxel/transpiler/toolkit.go` to detect `@actions/core`, `@actions/cache`, `@actions/artifact`, and `@actions/tool-cache` from `action.yml` + JS bytes.
+- [x] Build `CacheMountSpec` (`CacheSharing::{Shared, Private, Locked}`, `source_path`, `cache_id_for_job`, `default_toolkit_mounts`). (`lumet-cabi` `llb::add_mount` wiring pending.)
+- [x] Build `SecretMountSpec` (`secret_id`, `target`, `env_name`, `optional`) and `SshMountSpec` (`id`, `target`, `optional`).
+- [x] Build `NeedsDepMounts` exposing upstream job outputs read-only at `/.draxel/needs/<job_id>/` (zero `llb::Merge` conflicts across mixed base images).
+- [x] Port `InferToolkitOps` from `Draxel/transpiler/toolkit.go` to detect `@actions/core`, `@actions/cache`, `@actions/artifact`, and `@actions/tool-cache` from `runs.using` + JS bytes.
 - [ ] Build `GatewayProbe` mirroring `Draxel/frontend/toolkit_gateway.go` via `lumet-rs` `gateway-client` (`Container::{start, release}`, `ContainerProcess::wait`, `read_file`, `read_dir`, `stat_file`).
-- [ ] Implement `CacheConcurrencyPolicy`: atomic file writes, advisory file locking (`flock`), bounded `tokio::sync::Semaphore` limits, and lock-contention retry/backoff.
-- [ ] Add unit tests verifying deterministic `Definition` protobuf output and parallel branch independence.
+- [x] Implement `CacheConcurrencyPolicy`: atomic file writes (`write_atomic`), advisory file locking (`fs2` `flock`), bounded `tokio::sync::Semaphore` limits, and retry/backoff config.
+- [ ] Add unit tests verifying deterministic `Definition` protobuf output and parallel branch independence. (`infer`, `mounts`, and `concurrency` unit tests added.)
 
 ## Phase 4 — BuildKit-Native Cache, Tool-Cache & Artifacts (`toolkit-cache`, `toolkit-tool-cache`, `toolkit-artifact`)
 ### `toolkit-cache` (`@actions/cache`)

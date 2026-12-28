@@ -23,6 +23,7 @@ thiserror.workspace = true
 sha2.workspace = true
 hex.workspace = true
 serde.workspace = true
+fs2.workspace = true
 tokio.workspace = true
 prost = { workspace = true, optional = true }
 solver = { workspace = true, optional = true }
