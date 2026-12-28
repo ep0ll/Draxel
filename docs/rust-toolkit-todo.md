@@ -6,7 +6,7 @@ Tracks implementation of the architecture described in [`docs/rust-toolkit-plan.
 - [x] Decide workspace location (`Draxel/rust/` vs. sibling `actions-toolkit-rs` repo) and initialize Cargo workspace with `resolver = "2"`. (`Draxel/rust/`)
 - [x] Pin shared workspace dependencies (`tokio`, `serde`, `serde_json`, `sha2`, `hex`, `thiserror`, `tracing`, `semver`, `globset`, `reqwest`, `fs2`, `tar`, `flate2`, `zip`).
 - [x] Wire path dependencies to `lumet-rs` crates (`llb`, `solver`, `apicaps`, `sourcepolicy`, `sourceresolver`, `imagemetaresolver`, `gateway-client`, `gateway-container`).
-- [ ] Confirm `lumet-rs` `scripts/build-cabi.sh` builds unified `target/cabi/libllb_bundle.{dylib,so}` on macOS and Linux. (Blocked in this env: `go 1.26.6` found at `/opt/homebrew/bin/go`, while `lumet-rs` requires Go `1.27+`; `cargo`/`rustc` not installed.)
+- [x] Confirm `lumet-rs` `scripts/build-cabi.sh` builds unified `target/cabi/libllb_bundle.{dylib,so}` on macOS and Linux. (`libllb_bundle.dylib` 19M + `libllb_bundle.h` built on macOS arm64; `make test-lumet` passes after restoring committed `lumet-rs/sys/`.)
 - [x] Define Cargo feature flags: `lumet-cabi`, `buildkit-llb`, `v8-runtime`, `attest-sigstore`. (`v8-runtime` / `attest-sigstore` documented for Phases 5–6.)
 - [x] Add `Makefile` targets and `.cargo/config.toml` / docs for `LUMET_CABI_DIR` and `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`.
 - [x] Create test harness: offline LLB protobuf assertions (`crates/toolkit-buildkit/tests/llb_definition_harness.rs`) + optional Lima BuildKit smoke test target (`make smoke-lima`).

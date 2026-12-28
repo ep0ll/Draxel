@@ -1,10 +1,11 @@
 LUMET_DIR := ../../lumet-rs
+LUMET_BUILDKIT_DIR := $(abspath $(LUMET_DIR)/vendor/github.com/moby/buildkit)
 CABI_DIR := $(abspath $(LUMET_DIR)/target/cabi)
 
 .PHONY: cabi check test test-lumet smoke-lima
 
 cabi:
-	cd $(LUMET_DIR) && scripts/build-cabi.sh
+	cd $(LUMET_DIR) && LUMET_BUILDKIT_DIR="$(LUMET_BUILDKIT_DIR)" scripts/build-cabi.sh
 
 check:
 	cargo check --workspace --all-targets
